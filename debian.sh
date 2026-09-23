@@ -11,6 +11,19 @@ FTPSYNC_LOG_DIR="${FTPSYNC_LOG_DIR:-"/var/log/ftpsync"}"
 
 trap 'kill $(jobs -p)' EXIT
 
+# Clean up stale ftpsync locks left behind by killed runs.
+# tunasync never runs two instances of the same job concurrently,
+# so any pre-existing lock older than 12h belongs to a dead run.
+if [[ -n "${TUNASYNC_WORKING_DIR:-}" ]]; then
+	for lock in "${TUNASYNC_WORKING_DIR}"/Archive-Update-in-Progress-*; do
+		[[ -e "${lock}" ]] || continue
+		if [[ -n $(find "${lock}" -mmin +720 2>/dev/null) ]]; then
+			rm -f "${lock}"
+			echo "Removed stale lock: ${lock}"
+		fi
+	done
+fi
+
 if [[ $1 == sync:archive:* ]]; then
 	${FTPSYNC} $1 &
 	PID=$!
