@@ -19,7 +19,8 @@ if [[ -n "${TUNASYNC_WORKING_DIR:-}" ]]; then
 		[[ -e "${lock}" ]] || continue
 		# Conditional pipeline instead of a command-substitution emptiness
 		# test, so a find error cannot kill the script under set -e/pipefail.
-		if find "${lock}" -mmin +720 -print -quit 2>/dev/null | grep -q .; then
+		# -type f skips directories, on which rm -f would fail and abort.
+		if find "${lock}" -type f -mmin +720 -print -quit 2>/dev/null | grep -q .; then
 			rm -f "${lock}"
 			echo "Removed stale lock: ${lock}"
 		fi
