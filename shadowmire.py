@@ -1661,6 +1661,17 @@ def cli(ctx: click.Context, repo: str) -> None:
     ctx.obj["local_db"] = local_db
 
 
+@cli.result_callback()
+@click.pass_context
+def exit_if_stop_requested(ctx: click.Context, result: Any, **kwargs: Any) -> None:
+    # Command paths without a polling loop (do_update, do_remove,
+    # list_packages_with_serial, clear_invalid_packages) would otherwise
+    # keep running and return success after a SIGTERM.
+    if stop_requested:
+        logger.info("Termination requested; exiting")
+        sys.exit(1)
+
+
 def compile_regexes(exclude: tuple[str, ...]) -> list[re.Pattern[str]]:
     return [re.compile(i) for i in exclude]
 
@@ -1713,6 +1724,9 @@ def sync(
     if stop_requested:
         sys.exit(1)
     syncer.finalize(plan.remote_last_serial)
+    if stop_requested:
+        # SIGTERM arrived while finalize() was writing the indexes
+        sys.exit(1)
 
     logger.info("Synchronization finished. Success: %s", success)
 
@@ -1805,7 +1819,9 @@ def verify(
     )
     for package_name in not_in_local:
         if stop_requested:
-            logger.info("Termination requested; exiting")
+            # Step 1 removals commit SQLite; keep downstream local.json in sync
+            logger.info("Termination requested; saving state and exiting")
+            local_db.dump_json()
             sys.exit(1)
         logger.info("package %s not in local db", package_name)
         if remove_not_in_local:
@@ -1825,7 +1841,9 @@ def verify(
     )
     for package_name in plan.remove:
         if stop_requested:
-            logger.info("Termination requested; exiting")
+            # Step 2 removals commit SQLite; keep downstream local.json in sync
+            logger.info("Termination requested; saving state and exiting")
+            local_db.dump_json()
             sys.exit(1)
         # We only take the plan.remove part here
         logger.info("package %s not in remote index", package_name)
@@ -1942,6 +1960,11 @@ def verify(
             if path not in ref_set:
                 logger.info("removing unreferenced file %s", path)
                 Path(path).unlink(missing_ok=True)
+
+    # The path-cache loop above may be empty; never report success after SIGTERM
+    if stop_requested:
+        logger.info("Termination requested; exiting")
+        sys.exit(1)
 
     logger.info("Verification finished. Success: %s", success)
 
