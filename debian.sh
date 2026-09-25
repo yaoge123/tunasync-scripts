@@ -17,7 +17,9 @@ trap 'kill $(jobs -p)' EXIT
 if [[ -n "${TUNASYNC_WORKING_DIR:-}" ]]; then
 	for lock in "${TUNASYNC_WORKING_DIR}"/Archive-Update-in-Progress-*; do
 		[[ -e "${lock}" ]] || continue
-		if [[ -n $(find "${lock}" -mmin +720 2>/dev/null) ]]; then
+		# Conditional pipeline instead of a command-substitution emptiness
+		# test, so a find error cannot kill the script under set -e/pipefail.
+		if find "${lock}" -mmin +720 -print -quit 2>/dev/null | grep -q .; then
 			rm -f "${lock}"
 			echo "Removed stale lock: ${lock}"
 		fi
