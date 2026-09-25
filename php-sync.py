@@ -98,12 +98,28 @@ def download_asc(filename):
         tmp.unlink(missing_ok=True)
 
 
+def local_ok(dst, sha256):
+    # A non-empty local file is only trusted if its hash matches what the
+    # API published; truncated/corrupted leftovers get re-downloaded.
+    if not dst.is_file() or dst.stat().st_size == 0:
+        return False
+    h = hashlib.sha256()
+    with open(dst, 'rb') as f:
+        while chunk := f.read(1024 ** 2):
+            h.update(chunk)
+    if h.hexdigest() != sha256:
+        print(f'WARN: {dst.name} exists but sha256 mismatch, re-downloading',
+              flush=True)
+        return False
+    return True
+
+
 def main():
     files = remote_filelist()
     downloaded, skipped, failed = 0, 0, 0
     for filename, sha256 in sorted(files.items()):
         dst = WORKING_DIR / filename
-        if dst.is_file() and dst.stat().st_size > 0:
+        if local_ok(dst, sha256):
             print(f'skipping {filename}', flush=True)
             skipped += 1
         else:
