@@ -45,8 +45,16 @@ def remote_filelist():
     for line in sorted(lines):
         rel = get_json(f'{API_URL}?json&version={line}')
         for src in rel.get('source', []):
-            if 'sha256' in src:
-                files[src['filename']] = src['sha256']
+            if 'sha256' not in src:
+                continue
+            filename = src['filename']
+            # Only accept plain basenames: a name containing '/' or '..'
+            # could escape WORKING_DIR when used to build local paths.
+            if '/' in filename or '..' in filename:
+                print(f'WARN: ignoring suspicious filename {filename!r}',
+                      flush=True)
+                continue
+            files[filename] = src['sha256']
     return files
 
 
