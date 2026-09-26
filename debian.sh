@@ -12,19 +12,16 @@ FTPSYNC_LOG_DIR="${FTPSYNC_LOG_DIR:-"/var/log/ftpsync"}"
 trap 'kill $(jobs -p)' EXIT
 
 # Clean up stale ftpsync locks left behind by killed runs.
-# tunasync never runs two instances of the same job concurrently,
-# so any pre-existing lock older than 12h belongs to a dead run.
+# ftpsync normally takes over an existing lock when kill -0 on the recorded
+# PID fails, but our workers run in Docker containers: a container restart
+# resets the PID namespace, so the stale lock's PID can match a live
+# in-container process and ftpsync keeps exiting "lock file still exists"
+# forever. The 12h age limit protects a manual or push-triggered ftpsync
+# currently running on the same tree. Assumes ftpsync's TO equals
+# TUNASYNC_WORKING_DIR.
 if [[ -n "${TUNASYNC_WORKING_DIR:-}" ]]; then
-	for lock in "${TUNASYNC_WORKING_DIR}"/Archive-Update-in-Progress-*; do
-		[[ -e "${lock}" ]] || continue
-		# Conditional pipeline instead of a command-substitution emptiness
-		# test, so a find error cannot kill the script under set -e/pipefail.
-		# -type f skips directories, on which rm -f would fail and abort.
-		if find "${lock}" -type f -mmin +720 -print -quit 2>/dev/null | grep -q .; then
-			rm -f "${lock}"
-			echo "Removed stale lock: ${lock}"
-		fi
-	done
+	find "${TUNASYNC_WORKING_DIR}" -maxdepth 1 -type f \
+		-name 'Archive-Update-in-Progress-*' -mmin +720 -print -delete || true
 fi
 
 if [[ $1 == sync:archive:* ]]; then
