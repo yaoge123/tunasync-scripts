@@ -1668,7 +1668,12 @@ def exit_if_stop_requested(ctx: click.Context, result: Any, **kwargs: Any) -> No
     # list_packages_with_serial, clear_invalid_packages) would otherwise
     # keep running and return success after a SIGTERM.
     if stop_requested:
-        logger.info("Termination requested; exiting")
+        logger.info("Termination requested; saving state and exiting")
+        local_db = ctx.obj.get("local_db")
+        if local_db is not None:
+            # do_update/do_remove/clear_invalid_packages may already have
+            # committed SQLite changes; keep local.json in sync before exit.
+            local_db.dump_json()
         sys.exit(1)
 
 
@@ -1773,6 +1778,10 @@ def genlocal(ctx: click.Context) -> None:
     logger.info(
         "%d out of %d packages have valid serial number", len(local), len(dir_items)
     )
+    if stop_requested:
+        # Do not start the destructive rebuild after a termination request
+        logger.info("Termination requested; exiting")
+        sys.exit(1)
     local_db.nuke(commit=False)
     local_db.batch_set(local)
     local_db.dump_json()
