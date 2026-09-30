@@ -18,7 +18,8 @@ from os.path import (
 )  # fast path computation, instead of accessing real files like pathlib
 from contextlib import contextmanager
 import sqlite3
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Empty, SimpleQueue
 import signal
 import tomllib
 from copy import deepcopy
@@ -74,51 +75,69 @@ class PackageNotFoundError(Exception):
     pass
 
 
-# Raising an exception from the SIGTERM handler is unreliable: the main
-# thread is usually blocked waiting on futures, so the handler may fire
-# late or not at all (in production a SIGTERM'd run kept downloading until
-# SIGKILL, while another ignored TERM for hours). Set a flag instead and
-# let the worker loops exit at the next completed future.
+class ExitProgramException(BaseException):
+    """Bypass ordinary per-package exception handlers."""
+
+
 stop_requested = False
 
 
 def exit_handler(signum: int, frame: Optional[FrameType]) -> None:
     global stop_requested
     stop_requested = True
+    raise ExitProgramException
 
 
 signal.signal(signal.SIGTERM, exit_handler)
+signal.signal(signal.SIGINT, exit_handler)
 
 
-def exit_with_futures(futures: dict[Future[Any], Any]) -> NoReturn:
-    logger.info("Exiting...")
-    for future in futures:
-        future.cancel()
-    # Downloads are atomic (tmp file + rename) and callers dump local_db state
-    # before getting here, so there is nothing worth waiting for: both the
-    # ThreadPoolExecutor context manager and the interpreter shutdown would
-    # block on non-daemon worker threads until in-flight downloads finish or
-    # time out. Exit immediately instead of risking a SIGKILL later.
-    logging.shutdown()
-    os._exit(1)
-
-
-def as_completed_with_stop(
-    futures: dict[Future[Any], Any], on_stop: Optional[Callable[[], Any]] = None
+def interruptible_as_completed(
+    futures: dict[Future[Any], Any],
 ) -> Generator[Future[Any], None, None]:
-    """as_completed() that exits promptly once a stop is requested.
-
-    Polls the stop flag as each future completes. On stop, on_stop runs
-    first (e.g. local_db.dump_json, since earlier steps may already have
-    committed changes), then pending futures are cancelled and the process
-    exits without waiting for in-flight ones (see exit_with_futures).
-    """
-    for future in as_completed(futures):
+    # Signal exceptions can be swallowed by cleanup callbacks such as __del__.
+    # Poll the flag too, without repeatedly scanning all pending futures.
+    completed: SimpleQueue[Future[Any]] = SimpleQueue()
+    for future in futures:
+        future.add_done_callback(completed.put)
+    remaining = len(futures)
+    while remaining:
         if stop_requested:
-            if on_stop is not None:
-                on_stop()
-            exit_with_futures(futures)
+            raise ExitProgramException
+        try:
+            future = completed.get(timeout=0.2)
+        except Empty:
+            continue
         yield future
+        remaining -= 1
+    if stop_requested:
+        raise ExitProgramException
+
+
+def exit_with_futures(
+    futures: dict[Future[Any], Any], local_db: Optional["LocalVersionKV"] = None
+) -> NoReturn:
+    # Do not interrupt state saving with another termination request.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        logger.info("Exiting...")
+        for future in futures:
+            future.cancel()
+        if local_db is not None:
+            # The signal may have interrupted a transaction (e.g. genlocal).
+            # Publish only committed state, which survives this process.
+            local_db.conn.rollback()
+            local_db.dump_json()
+    except Exception:
+        logger.exception("Failed to save state during termination")
+    finally:
+        # SystemExit would wait for running workers in the executor's __exit__
+        # and again at interpreter shutdown. Unfinished projects are retried.
+        try:
+            logging.shutdown()
+        finally:
+            os._exit(1)
 
 
 class LocalVersionKV:
@@ -931,13 +950,14 @@ class SyncBase:
 
         to_update = []
         with ThreadPoolExecutor(max_workers=IOWORKERS) as executor:
-            futures = {
-                executor.submit(is_consistent, package_name): package_name
-                for package_name in package_names
-            }
+            futures = {}
             try:
+                futures = {
+                    executor.submit(is_consistent, package_name): package_name
+                    for package_name in package_names
+                }
                 for future in tqdm(
-                    as_completed_with_stop(futures),
+                    interruptible_as_completed(futures),
                     total=len(package_names),
                     desc="Checking consistency",
                 ):
@@ -952,14 +972,10 @@ class SyncBase:
                         )
                         raise
             except:
-                exit_with_futures(futures)
+                exit_with_futures(futures, self.local_db)
 
         logger.info("%s packages to update in check_and_update()", len(to_update))
         return self.parallel_update(to_update, file_inclusion_checker)
-
-    def _dump_on_stop(self) -> None:
-        logger.info("Termination requested; saving state and cancelling pending downloads")
-        self.local_db.dump_json()
 
     def parallel_update(
         self,
@@ -968,23 +984,22 @@ class SyncBase:
     ) -> bool:
         success = True
         with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-            futures = {
-                executor.submit(
-                    self.do_update,
-                    package_name,
-                    file_inclusion_checker,
-                    False,
-                ): (
-                    idx,
-                    package_name,
-                )
-                for idx, package_name in enumerate(package_names)
-            }
+            futures = {}
             try:
+                futures = {
+                    executor.submit(
+                        self.do_update,
+                        package_name,
+                        file_inclusion_checker,
+                        False,
+                    ): (
+                        idx,
+                        package_name,
+                    )
+                    for idx, package_name in enumerate(package_names)
+                }
                 for future in tqdm(
-                    as_completed_with_stop(futures, on_stop=self._dump_on_stop),
-                    total=len(package_names),
-                    desc="Updating",
+                    interruptible_as_completed(futures), total=len(package_names), desc="Updating"
                 ):
                     idx, package_name = futures[future]
                     try:
@@ -1001,8 +1016,8 @@ class SyncBase:
                     if idx % 100 == 0:
                         logger.info("dumping local db...")
                         self.local_db.dump_json()
-            except KeyboardInterrupt:
-                exit_with_futures(futures)
+            except (ExitProgramException, KeyboardInterrupt):
+                exit_with_futures(futures, self.local_db)
         return success
 
     def do_sync_plan(
@@ -1014,20 +1029,7 @@ class SyncBase:
         to_update = plan.update
 
         for package_name in to_remove:
-            if stop_requested:
-                logger.info(
-                    "Termination requested during removals; saving state and exiting"
-                )
-                self.local_db.dump_json()
-                sys.exit(1)
             self.do_remove(package_name)
-
-        if stop_requested:
-            # Also covers the empty `to_update` case, where parallel_update()
-            # would never enter its loop and the flag would go unnoticed.
-            logger.info("Termination requested; saving state and exiting")
-            self.local_db.dump_json()
-            sys.exit(1)
 
         return self.parallel_update(to_update, file_inclusion_checker)
 
@@ -1677,22 +1679,6 @@ def cli(ctx: click.Context, repo: str) -> None:
     ctx.obj["local_db"] = local_db
 
 
-@cli.result_callback()
-@click.pass_context
-def exit_if_stop_requested(ctx: click.Context, result: Any, **kwargs: Any) -> None:
-    # Command paths without a polling loop (do_update, do_remove,
-    # list_packages_with_serial, clear_invalid_packages) would otherwise
-    # keep running and return success after a SIGTERM.
-    if stop_requested:
-        logger.info("Termination requested; saving state and exiting")
-        local_db = ctx.obj.get("local_db")
-        if local_db is not None:
-            # do_update/do_remove/clear_invalid_packages may already have
-            # committed SQLite changes; keep local.json in sync before exit.
-            local_db.dump_json()
-        sys.exit(1)
-
-
 def compile_regexes(exclude: tuple[str, ...]) -> list[re.Pattern[str]]:
     return [re.compile(i) for i in exclude]
 
@@ -1742,12 +1728,7 @@ def sync(
     with overwrite(basedir / "plan.json") as f:
         json.dump(plan, f, default=vars, indent=2)
     success = syncer.do_sync_plan(plan, file_inclusion_checker)
-    if stop_requested:
-        sys.exit(1)
     syncer.finalize(plan.remote_last_serial)
-    if stop_requested:
-        # SIGTERM arrived while finalize() was writing the indexes
-        sys.exit(1)
 
     logger.info("Synchronization finished. Success: %s", success)
 
@@ -1766,13 +1747,14 @@ def genlocal(ctx: click.Context) -> None:
     dir_items = [d for d in fast_iterdir(json_dir, "file")]
     logger.info("Detected %s packages in %s in total", len(dir_items), json_dir)
     with ThreadPoolExecutor(max_workers=IOWORKERS) as executor:
-        futures = {
-            executor.submit(get_local_serial, package_metapath): package_metapath
-            for package_metapath in dir_items
-        }
+        futures = {}
         try:
+            futures = {
+                executor.submit(get_local_serial, package_metapath): package_metapath
+                for package_metapath in dir_items
+            }
             for future in tqdm(
-                as_completed_with_stop(futures),
+                interruptible_as_completed(futures),
                 total=len(dir_items),
                 desc="Reading packages from json/",
             ):
@@ -1787,15 +1769,11 @@ def genlocal(ctx: click.Context) -> None:
                     logger.warning(
                         "%s generated an exception", package_name, exc_info=True
                     )
-        except KeyboardInterrupt:
-            exit_with_futures(futures)
+        except (ExitProgramException, KeyboardInterrupt):
+            exit_with_futures(futures, local_db)
     logger.info(
         "%d out of %d packages have valid serial number", len(local), len(dir_items)
     )
-    if stop_requested:
-        # Do not start the destructive rebuild after a termination request
-        logger.info("Termination requested; exiting")
-        sys.exit(1)
     local_db.nuke(commit=False)
     local_db.batch_set(local)
     local_db.dump_json()
@@ -1841,11 +1819,6 @@ def verify(
         len(local_names),
     )
     for package_name in not_in_local:
-        if stop_requested:
-            # Step 1 removals commit SQLite; keep downstream local.json in sync
-            logger.info("Termination requested; saving state and exiting")
-            local_db.dump_json()
-            sys.exit(1)
         logger.info("package %s not in local db", package_name)
         if remove_not_in_local:
             # Old bandersnatch would download packages without normalization,
@@ -1863,11 +1836,6 @@ def verify(
         len(plan.remove),
     )
     for package_name in plan.remove:
-        if stop_requested:
-            # Step 2 removals commit SQLite; keep downstream local.json in sync
-            logger.info("Termination requested; saving state and exiting")
-            local_db.dump_json()
-            sys.exit(1)
         # We only take the plan.remove part here
         logger.info("package %s not in remote index", package_name)
         syncer.do_remove(package_name, remove_packages=False)
@@ -1891,14 +1859,15 @@ def verify(
                             res.append(file.path)
                 return res
 
-        futures = {
-            executor.submit(
-                packages_iterate, first_dir.name, idx % IOWORKERS
-            ): first_dir.name
-            for idx, first_dir in enumerate(fast_iterdir((basedir / "packages"), "dir"))
-        }
+        futures = {}
         try:
-            for future in as_completed_with_stop(futures):
+            futures = {
+                executor.submit(
+                    packages_iterate, first_dir.name, idx % IOWORKERS
+                ): first_dir.name
+                for idx, first_dir in enumerate(fast_iterdir((basedir / "packages"), "dir"))
+            }
+            for future in interruptible_as_completed(futures):
                 sname = futures[future]
                 try:
                     for p in future.result():
@@ -1908,8 +1877,8 @@ def verify(
                         raise
                     logger.warning("%s generated an exception", sname, exc_info=True)
                     success = False
-        except KeyboardInterrupt:
-            exit_with_futures(futures)
+        except (ExitProgramException, KeyboardInterrupt):
+            exit_with_futures(futures, local_db)
 
     logger.info(
         "====== Step 4. Make sure all local indexes are valid, and (if --sync-packages) have valid local package files ======"
@@ -1949,12 +1918,13 @@ def verify(
                     nps.append(metadata_np)
             return nps
 
-        futures = {
-            executor.submit(iterate_simple, sname): sname for sname in simple_dirs
-        }
+        futures = {}
         try:
+            futures = {
+                executor.submit(iterate_simple, sname): sname for sname in simple_dirs
+            }
             for future in tqdm(
-                as_completed_with_stop(futures),
+                interruptible_as_completed(futures),
                 total=len(simple_dirs),
                 desc="Iterating simple/ directory",
             ):
@@ -1968,22 +1938,14 @@ def verify(
                         raise
                     logger.warning("%s generated an exception", sname, exc_info=True)
                     success = False
-        except KeyboardInterrupt:
-            exit_with_futures(futures)
+        except (ExitProgramException, KeyboardInterrupt):
+            exit_with_futures(futures, local_db)
 
         # Part 2: handling packages
         for path in tqdm(packages_pathcache, desc="Iterating path cache"):
-            if stop_requested:
-                logger.info("Termination requested; exiting")
-                sys.exit(1)
             if path not in ref_set:
                 logger.info("removing unreferenced file %s", path)
                 Path(path).unlink(missing_ok=True)
-
-    # The path-cache loop above may be empty; never report success after SIGTERM
-    if stop_requested:
-        logger.info("Termination requested; exiting")
-        sys.exit(1)
 
     logger.info("Verification finished. Success: %s", success)
 
@@ -2054,5 +2016,17 @@ def clear_invalid_packages(ctx: click.Context) -> None:
     logger.info("Removed %s invalid status in local database", total)
 
 
+def main() -> None:
+    obj: dict[str, Any] = {}
+    try:
+        cli(obj=obj)
+    except (ExitProgramException, KeyboardInterrupt):
+        # Also cover sequential commands and phases outside worker loops.
+        exit_with_futures({}, obj.get("local_db"))
+    finally:
+        if stop_requested:
+            exit_with_futures({}, obj.get("local_db"))
+
+
 if __name__ == "__main__":
-    cli(obj={})
+    main()
