@@ -8,6 +8,9 @@ _here=`dirname $(realpath $0)`
 SHADOWMIRE=${SHADOWMIRE:-"${_here}/shadowmire.py"}
 PYPI_MASTER="https://pypi.org"
 
+# PyPI 官方允许最多 10 并发；tunasync worker 重启前 conf 里的 SHADOWMIRE_WORKERS 不生效，先在这里兜底
+export SHADOWMIRE_WORKERS="${SHADOWMIRE_WORKERS:-10}"
+
 TUNASYNC_UPSTREAM=${TUNASYNC_UPSTREAM_URL:-$PYPI_MASTER}
 
 CONF="/tmp/shadowmire.conf"
