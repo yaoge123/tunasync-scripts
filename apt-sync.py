@@ -429,7 +429,7 @@ def main():
                     failed.append((os, comp, arch))
     if len(failed) > 0:
         logger.error(f"Failed APT repos of {args.base_url}: {failed}")
-        return
+        return 1
     if args.delete or args.delete_dry_run:
         apt_delete_old_debs(args.working_dir, deb_set, args.delete_dry_run)
 
@@ -440,4 +440,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

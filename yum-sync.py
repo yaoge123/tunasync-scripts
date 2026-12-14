@@ -320,10 +320,13 @@ enabled=1
                 ]
                 logger.info(f"Launching createrepo with command: {cmd_args}")
                 ret = sp.run(cmd_args)
+                if ret.returncode != 0:
+                    failed.append((str(path), arch))
             calc_repo_size(path)
 
     if len(failed) > 0:
         logger.error(f"Failed YUM repos: {failed}")
+        return 1
     else:
         if len(REPO_SIZE_FILE) > 0:
             with open(REPO_SIZE_FILE, "a") as fd:
@@ -332,4 +335,4 @@ enabled=1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
