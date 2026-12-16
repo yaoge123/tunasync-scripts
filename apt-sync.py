@@ -13,7 +13,7 @@ import time
 import traceback
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import requests
 
@@ -53,6 +53,7 @@ ARCH_NO_PKGIDX = ["dep11", "i18n", "cnf", "neon"]
 MAX_RETRY = int(os.getenv("MAX_RETRY", "3"))
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "1800"))
 REPO_SIZE_FILE = os.getenv("REPO_SIZE_FILE", "")
+EXCLUDED_PACKAGES = set(os.getenv("APT_SYNC_EXCLUDE", "").split())
 
 pattern_os_template = re.compile(r"@\{(.+)\}")
 pattern_package_name = re.compile(r"^Filename: (.+)$", re.MULTILINE)
@@ -153,7 +154,10 @@ def apt_mirror(
     arch: str,
     dest_base_dir: Path,
     deb_set: Dict[str, int],
+    excluded_packages: Optional[List[str]] = None,
 ) -> int:
+    if excluded_packages is None:
+        excluded_packages = []
     if not dest_base_dir.is_dir():
         logger.error("Destination directory is empty, cannot continue")
         return 1
@@ -318,6 +322,10 @@ def apt_mirror(
             dest_dir.mkdir(parents=True, exist_ok=True)
         if dest_filename.suffix == ".deb":
             deb_set[str(dest_filename.relative_to(dest_base_dir))] = pkg_size
+        if pkg_filename in EXCLUDED_PACKAGES:
+            logger.warning(f"Explicitly excluding {pkg_filename}")
+            excluded_packages.append(pkg_filename)
+            continue
         if dest_filename.is_file() and dest_filename.stat().st_size == pkg_size:
             logger.info(f"Skipping {pkg_filename}, size {pkg_size}")
             continue
@@ -415,6 +423,7 @@ def main():
 
     args.working_dir.mkdir(parents=True, exist_ok=True)
     failed = []
+    excluded = []
     deb_set = {}
 
     for os, arch_list, comp_list in zip(os_list, arch_lists, component_lists):
@@ -422,11 +431,14 @@ def main():
             for arch in arch_list:
                 if (
                     apt_mirror(
-                        args.base_url, os, comp, arch, args.working_dir, deb_set=deb_set
+                        args.base_url, os, comp, arch, args.working_dir, deb_set=deb_set,
+                        excluded_packages=excluded,
                     )
                     != 0
                 ):
                     failed.append((os, comp, arch))
+    if excluded:
+        logger.warning(f"Explicitly excluded package entries: {excluded}")
     if len(failed) > 0:
         logger.error(f"Failed APT repos of {args.base_url}: {failed}")
         return 1
