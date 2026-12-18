@@ -296,6 +296,8 @@ enabled=1
         ]
         if args.pass_arch_to_reposync:
             cmd_args += ["--arch", arch]
+        for excluded_package in os.getenv("YUM_SYNC_EXCLUDE", "").split():
+            cmd_args += ["--exclude", excluded_package]
         logger.info(f"Launching dnf reposync with command: {cmd_args}")
         ret = sp.run(cmd_args)
         if ret.returncode != 0:
