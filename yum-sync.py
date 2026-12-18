@@ -307,10 +307,11 @@ enabled=1
             if args.download_repodata:
                 download_repodata(url, path)
             else:
-                shutil.rmtree(".repodata", True)
+                shutil.rmtree(path / ".repodata", True)
                 cmd_args = [
                     "createrepo_c",
                     "--update",
+                    "--general-compress-type=gz",
                     "-v",
                     "-c",
                     cache_dir,
