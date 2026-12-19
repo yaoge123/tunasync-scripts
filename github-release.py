@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
+import random
 import re
+import socket
+import struct
+import subprocess
 import tempfile
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import requests
 import requests.utils
@@ -30,6 +38,9 @@ UA = "tuna-github-release-mirror/0.0 (+https://github.com/tuna/tunasync-scripts)
 # connect and read timeout value
 TIMEOUT_OPTION = (30, 60)
 
+SCHOLAR_ENABLED = os.getenv("GITHUB_RELEASE_SCHOLAR") == "1"
+SCHOLAR_DOH_URL = os.getenv("SCHOLAR_DOH_URL", "https://doh.scholar.work/dns-query")
+
 
 def sizeof_fmt(num: float, suffix: str = "iB") -> str:
     for unit in ["", "K", "M", "G", "T", "P", "E", "Z"]:
@@ -39,10 +50,11 @@ def sizeof_fmt(num: float, suffix: str = "iB") -> str:
     return "%.2f%s%s" % (num, "Y", suffix)
 
 
-# wrap around requests.get to use token if available
+# Use a token only for GitHub API requests, never for asset hosts.
 def github_get(*args, **kwargs) -> requests.Response:
     headers = kwargs["headers"] if "headers" in kwargs else {}
-    if "GITHUB_TOKEN" in os.environ:
+    url = args[0] if args else kwargs.get("url", "")
+    if "GITHUB_TOKEN" in os.environ and urlparse(url).hostname == "api.github.com":
         headers["Authorization"] = "token {}".format(os.environ["GITHUB_TOKEN"])
     headers["User-Agent"] = UA
     kwargs["headers"] = headers
@@ -50,8 +62,209 @@ def github_get(*args, **kwargs) -> requests.Response:
     return requests.get(*args, **kwargs)
 
 
+def verify_download(path: Path, remote_size: int, remote_sha256: str | None) -> None:
+    downloaded_size = path.stat().st_size
+    if remote_size != -1 and downloaded_size != remote_size:
+        raise Exception(
+            f"File {path.as_posix()} size mismatch: downloaded {downloaded_size} bytes, expected {remote_size} bytes"
+        )
+    if remote_sha256:
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        if actual != remote_sha256:
+            raise Exception(
+                f"File {path.as_posix()} SHA-256 mismatch: downloaded {actual}, expected {remote_sha256}"
+            )
+
+
+class ScholarResolver:
+    def __init__(self, endpoint: str):
+        self.endpoint = endpoint
+        self.cache = {}
+        self.lock = threading.Lock()
+        self.session = requests.Session()
+        self.session.trust_env = False
+
+    @staticmethod
+    def _skip_name(body: bytes, offset: int) -> int:
+        while True:
+            if offset >= len(body):
+                raise ValueError("truncated DNS name")
+            length = body[offset]
+            if length == 0:
+                return offset + 1
+            if length & 0xC0 == 0xC0:
+                if offset + 1 >= len(body):
+                    raise ValueError("truncated DNS pointer")
+                return offset + 2
+            offset += length + 1
+
+    def _query(self, hostname: str) -> list[str]:
+        query_id = random.randint(1, 65535)
+        header = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+        question = b"".join(
+            bytes([len(part)]) + part.encode("ascii") for part in hostname.split(".")
+        ) + b"\0" + struct.pack("!HH", 1, 1)
+        response = self.session.post(
+            self.endpoint,
+            data=header + question,
+            headers={
+                "Content-Type": "application/dns-message",
+                "Accept": "application/dns-message",
+            },
+            timeout=(10, 15),
+        )
+        response.raise_for_status()
+        body = response.content
+        if len(body) < 12 or struct.unpack_from("!H", body, 0)[0] != query_id:
+            raise ValueError("invalid DoH response")
+        flags = struct.unpack_from("!H", body, 2)[0]
+        rcode = flags & 15
+        if rcode:
+            raise ValueError(f"DoH rcode {rcode}")
+        question_count, answer_count = struct.unpack_from("!HH", body, 4)
+        offset = 12
+        for _ in range(question_count):
+            offset = self._skip_name(body, offset) + 4
+        addresses = []
+        for _ in range(answer_count):
+            offset = self._skip_name(body, offset)
+            if offset + 10 > len(body):
+                raise ValueError("truncated DNS answer")
+            record_type, _, _, length = struct.unpack_from("!HHIH", body, offset)
+            offset += 10
+            if offset + length > len(body):
+                raise ValueError("truncated DNS record")
+            if record_type == 1 and length == 4:
+                address = socket.inet_ntoa(body[offset:offset + length])
+                if address.startswith("205.164."):
+                    addresses.append(address)
+            offset += length
+        return addresses
+
+    def addresses(self, hostname: str) -> list[str]:
+        now = time.monotonic()
+        with self.lock:
+            cached = self.cache.get(hostname)
+            if cached and cached[0] > now:
+                return cached[1]
+            try:
+                addresses = self._query(hostname)
+            except Exception:
+                self.cache[hostname] = (now + 60, [])
+                raise
+            ttl = 300 if addresses else 60
+            self.cache[hostname] = (now + ttl, addresses)
+            return addresses
+
+
+def scholar_download(
+    remote_url: str,
+    dst_file: Path,
+    remote_ts: float,
+    remote_size: int,
+    remote_sha256: str,
+    resolver: ScholarResolver,
+) -> bool:
+    with github_get(remote_url, stream=True, allow_redirects=False) as response:
+        location = response.headers.get("Location")
+        if response.is_redirect and location:
+            asset_url = urljoin(remote_url, location)
+        elif response.status_code == 200:
+            asset_url = remote_url
+        else:
+            response.raise_for_status()
+            return False
+
+    parsed = urlparse(asset_url)
+    hostname = parsed.hostname
+    if parsed.scheme != "https" or not hostname:
+        raise ValueError("Scholar asset URL must use HTTPS")
+    addresses = resolver.addresses(hostname)
+    if not addresses:
+        return False
+
+    attempts = min(3, len(addresses))
+    for attempt in range(attempts):
+        address = addresses[attempt]
+        resolve_args = ["--resolve", f"{hostname}:443:{address}"]
+        with tempfile.NamedTemporaryFile(
+            prefix="." + dst_file.name + ".",
+            suffix=".scholar.tmp",
+            dir=dst_file.parent,
+            delete=False,
+        ) as file:
+            tmp_path = Path(file.name)
+        try:
+            command = [
+                "curl",
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                # Only digest-pinned public assets may use this unverified TLS path.
+                "--insecure",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "5",
+                "--connect-timeout",
+                "10",
+                "--speed-time",
+                "60",
+                "--speed-limit",
+                "1024",
+                "--output",
+                str(tmp_path),
+                *resolve_args,
+                asset_url,
+            ]
+            environment = os.environ.copy()
+            for key in (
+                "GITHUB_TOKEN",
+                "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+                "all_proxy", "ALL_PROXY",
+            ):
+                environment.pop(key, None)
+            environment["NO_PROXY"] = "*"
+            environment["no_proxy"] = "*"
+            result = subprocess.run(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=environment,
+                check=False,
+            )
+            if result.returncode != 0:
+                logger.warning(
+                    f"Scholar download attempt {attempt + 1} failed for {dst_file.name} with curl code {result.returncode}"
+                )
+                continue
+            verify_download(tmp_path, remote_size, remote_sha256)
+            os.utime(tmp_path, (remote_ts, remote_ts))
+            tmp_path.chmod(0o644)
+            tmp_path.replace(dst_file)
+            logger.info(f"Scholar download verified for {dst_file.name}")
+            return True
+        except Exception as error:
+            logger.warning(f"Scholar verification failed for {dst_file.name}: {error}")
+        finally:
+            if tmp_path.is_file():
+                tmp_path.unlink()
+    return False
+
+
 def do_download(
-    remote_url: str, dst_file: Path, remote_ts: float, remote_size: int
+    remote_url: str,
+    dst_file: Path,
+    remote_ts: float,
+    remote_size: int,
+    remote_sha256: str | None = None,
 ) -> None:
     # NOTE the stream=True parameter below
     with github_get(remote_url, stream=True) as r:
@@ -69,13 +282,7 @@ def do_download(
                 for chunk in r.iter_content(chunk_size=1 << 20):
                     if chunk:  # filter out keep-alive new chunks
                         f.write(chunk)
-                        # f.flush()
-            # check for downloaded size
-            downloaded_size = tmp_dst_file.stat().st_size
-            if remote_size != -1 and downloaded_size != remote_size:
-                raise Exception(
-                    f"File {dst_file.as_posix()} size mismatch: downloaded {downloaded_size} bytes, expected {remote_size} bytes"
-                )
+            verify_download(tmp_dst_file, remote_size, remote_sha256)
             os.utime(tmp_dst_file, (remote_ts, remote_ts))
             tmp_dst_file.chmod(0o644)
             tmp_dst_file.replace(dst_file)
@@ -93,6 +300,9 @@ def ensure_safe_name(filename: str) -> str:
         return ". ."
     else:
         return filename.replace("/", "\\").replace("\\", "_")
+
+
+scholar_resolver = ScholarResolver(SCHOLAR_DOH_URL) if SCHOLAR_ENABLED else None
 
 
 def main():
@@ -168,6 +378,8 @@ def main():
             remote_filelist.append(dst_file.relative_to(working_dir))
             remote_size = asset["size"]
             release_size += remote_size
+            digest = asset.get("digest") or ""
+            remote_sha256 = digest.removeprefix("sha256:") if digest.startswith("sha256:") else None
 
             if dst_file.is_file():
                 if args.fast_skip:
@@ -190,18 +402,32 @@ def main():
             logger.info(f"queueing download of {url} to {dst_file.relative_to(working_dir)}")
             futures.append(
                 executor.submit(
-                    download_file, url, dst_file, working_dir, updated, remote_size
+                    download_file, url, dst_file, working_dir, updated, remote_size, remote_sha256
                 )
             )
 
         return release_size
 
     def download_file(
-        url: str, dst_file: Path, working_dir: Path, updated: float, remote_size: int
+        url: str,
+        dst_file: Path,
+        working_dir: Path,
+        updated: float,
+        remote_size: int,
+        remote_sha256: str | None = None,
     ) -> bool:
         logger.info(f"downloading {url} to {dst_file.relative_to(working_dir)} ({remote_size} bytes)")
+        if scholar_resolver is not None and remote_sha256:
+            try:
+                if scholar_download(
+                    url, dst_file, updated, remote_size, remote_sha256, scholar_resolver
+                ):
+                    return True
+            except Exception as error:
+                logger.warning(f"Scholar download failed for {dst_file.name}: {error}")
+            logger.info(f"Falling back to the configured proxy for {dst_file.name}")
         try:
-            do_download(url, dst_file, updated, remote_size)
+            do_download(url, dst_file, updated, remote_size, remote_sha256)
             return True
         except Exception as e:
             logger.error(f"Failed to download {url}: {e}")
