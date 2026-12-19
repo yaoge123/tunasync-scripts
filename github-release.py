@@ -40,6 +40,11 @@ TIMEOUT_OPTION = (30, 60)
 
 SCHOLAR_ENABLED = os.getenv("GITHUB_RELEASE_SCHOLAR") == "1"
 SCHOLAR_DOH_URL = os.getenv("SCHOLAR_DOH_URL", "https://doh.scholar.work/dns-query")
+SCHOLAR_ASSET_ADDRESSES = [
+    address.strip()
+    for address in os.getenv("SCHOLAR_ASSET_ADDRESSES", "").split(",")
+    if address.strip()
+]
 
 
 def sizeof_fmt(num: float, suffix: str = "iB") -> str:
@@ -81,8 +86,9 @@ def verify_download(path: Path, remote_size: int, remote_sha256: str | None) -> 
 
 
 class ScholarResolver:
-    def __init__(self, endpoint: str):
+    def __init__(self, endpoint: str, fallback_addresses: list[str] | None = None):
         self.endpoint = endpoint
+        self.fallback_addresses = fallback_addresses or []
         self.cache = {}
         self.lock = threading.Lock()
         self.session = requests.Session()
@@ -108,16 +114,23 @@ class ScholarResolver:
         question = b"".join(
             bytes([len(part)]) + part.encode("ascii") for part in hostname.split(".")
         ) + b"\0" + struct.pack("!HH", 1, 1)
-        response = self.session.post(
-            self.endpoint,
-            data=header + question,
-            headers={
-                "Content-Type": "application/dns-message",
-                "Accept": "application/dns-message",
-            },
-            timeout=(10, 15),
-        )
-        response.raise_for_status()
+        for attempt in range(3):
+            try:
+                response = self.session.post(
+                    self.endpoint,
+                    data=header + question,
+                    headers={
+                        "Content-Type": "application/dns-message",
+                        "Accept": "application/dns-message",
+                    },
+                    timeout=(10, 15),
+                )
+                response.raise_for_status()
+                break
+            except requests.RequestException:
+                if attempt == 2:
+                    raise
+                time.sleep(0.2 * (attempt + 1))
         body = response.content
         if len(body) < 12 or struct.unpack_from("!H", body, 0)[0] != query_id:
             raise ValueError("invalid DoH response")
@@ -146,13 +159,21 @@ class ScholarResolver:
         return addresses
 
     def addresses(self, hostname: str) -> list[str]:
-        now = time.monotonic()
         with self.lock:
+            now = time.monotonic()
             cached = self.cache.get(hostname)
             if cached and cached[0] > now:
                 return cached[1]
             try:
                 addresses = self._query(hostname)
+            except requests.RequestException:
+                if hostname == "release-assets.githubusercontent.com" and self.fallback_addresses:
+                    addresses = self.fallback_addresses
+                    self.cache[hostname] = (now + 300, addresses)
+                    logger.warning(f"Scholar DoH transport failed for {hostname}; using configured addresses")
+                    return addresses
+                self.cache[hostname] = (now + 2, [])
+                raise
             except Exception:
                 self.cache[hostname] = (now + 60, [])
                 raise
@@ -302,7 +323,9 @@ def ensure_safe_name(filename: str) -> str:
         return filename.replace("/", "\\").replace("\\", "_")
 
 
-scholar_resolver = ScholarResolver(SCHOLAR_DOH_URL) if SCHOLAR_ENABLED else None
+scholar_resolver = (
+    ScholarResolver(SCHOLAR_DOH_URL, SCHOLAR_ASSET_ADDRESSES) if SCHOLAR_ENABLED else None
+)
 
 
 def main():
