@@ -254,7 +254,7 @@ def main():
                     traceback.print_exc()
 
     for arch in arch_list:
-        dest_dirs = []
+        repo_entries = []
         conf = tempfile.NamedTemporaryFile("w", suffix=".conf")
         conf.write(
             """
@@ -275,36 +275,36 @@ enabled=1
             )
             dst = (args.working_dir / name).absolute()
             dst.mkdir(parents=True, exist_ok=True)
-            dest_dirs.append(dst)
+            repo_entries.append((name, url, dst))
         conf.flush()
-        # sp.run(["cat", conf.name])
-        # sp.run(["ls", "-la", cache_dir])
 
-        if len(dest_dirs) == 0:
+        if len(repo_entries) == 0:
             logger.info("Nothing to sync")
             failed.append(("", arch))
             continue
 
-        cmd_args = [
-            "dnf",
-            "reposync",
-            "-c",
-            conf.name,
-            "--delete",
-            "-p",
-            str(args.working_dir.absolute()),
-        ]
-        if args.pass_arch_to_reposync:
-            cmd_args += ["--arch", arch]
-        for excluded_package in os.getenv("YUM_SYNC_EXCLUDE", "").split():
-            cmd_args += ["--exclude", excluded_package]
-        logger.info(f"Launching dnf reposync with command: {cmd_args}")
-        ret = sp.run(cmd_args)
-        if ret.returncode != 0:
-            failed.append((name, arch))
-            continue
+        for name, url, path in repo_entries:
+            cmd_args = [
+                "dnf",
+                "reposync",
+                "-c",
+                conf.name,
+                "--repo",
+                name,
+                "--delete",
+                "-p",
+                str(args.working_dir.absolute()),
+            ]
+            if args.pass_arch_to_reposync:
+                cmd_args += ["--arch", arch]
+            for excluded_package in os.getenv("YUM_SYNC_EXCLUDE", "").split():
+                cmd_args += ["--exclude", excluded_package]
+            logger.info(f"Launching dnf reposync with command: {cmd_args}")
+            ret = sp.run(cmd_args)
+            if ret.returncode != 0:
+                failed.append((name, arch))
+                continue
 
-        for path in dest_dirs:
             path.mkdir(exist_ok=True)
             if args.download_repodata:
                 download_repodata(url, path)
