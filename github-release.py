@@ -446,9 +446,10 @@ def main():
                     url, dst_file, updated, remote_size, remote_sha256, scholar_resolver
                 ):
                     return True
+                logger.error(f"Scholar download failed for {dst_file.name}; no fallback is allowed")
             except Exception as error:
-                logger.warning(f"Scholar download failed for {dst_file.name}: {error}")
-            logger.info(f"Falling back to the configured proxy for {dst_file.name}")
+                logger.error(f"Scholar download failed for {dst_file.name}: {error}")
+            return False
         try:
             do_download(url, dst_file, updated, remote_size, remote_sha256)
             return True
