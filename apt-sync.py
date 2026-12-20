@@ -52,6 +52,8 @@ OS_TEMPLATE = {
 ARCH_NO_PKGIDX = ["dep11", "i18n", "cnf", "neon"]
 MAX_RETRY = int(os.getenv("MAX_RETRY", "3"))
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "1800"))
+CONNECT_TIMEOUT = int(os.getenv("APT_SYNC_CONNECT_TIMEOUT", "30"))
+READ_TIMEOUT = int(os.getenv("APT_SYNC_READ_TIMEOUT", "60"))
 REPO_SIZE_FILE = os.getenv("REPO_SIZE_FILE", "")
 EXCLUDED_PACKAGES = set(os.getenv("APT_SYNC_EXCLUDE", "").split())
 
@@ -92,7 +94,7 @@ def check_and_download(url: str, dst_file: Path, caching=False) -> int:
                 return 0
             download_cache[url] = bytes()
         start = time.time()
-        with requests.get(url, stream=True, timeout=(30, 60)) as r:
+        with requests.get(url, stream=True, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)) as r:
             r.raise_for_status()
             if "last-modified" in r.headers:
                 remote_ts = parsedate_to_datetime(

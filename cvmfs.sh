@@ -41,9 +41,9 @@ echo "All Ubuntu codenames: $ubuntu_dists_list"
 echo "All Debian codenames: $debian_dists_list"
 
 # =================== APT repos ===============================
-"$apt_sync" --delete "${BASE_URL}/apt" "$ubuntu_dists_list" main amd64,i386,amd64 "$APT_PATH"
+"$apt_sync" --delete "${BASE_URL}/apt" "$ubuntu_dists_list" main amd64,i386 "$APT_PATH"
 echo "Ubuntu finished"
-"$apt_sync" --delete "${BASE_URL}/apt" "$debian_dists_list" main amd64,i386,amd64 "$APT_PATH"
+"$apt_sync" --delete "${BASE_URL}/apt" "$debian_dists_list" main amd64,i386 "$APT_PATH"
 echo "Debian finished"
 
 # =================== YUM/DNF repos ==========================
