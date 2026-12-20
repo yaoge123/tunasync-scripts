@@ -69,6 +69,10 @@ Environment variables:
                              Default "0".
   CUSTOM_ENDPOINTS           Comma-separated list of additional index URLs
                              to crawl. Required for non-PyTorch upstreams.
+  STRIP_PREFIX               Fixed leading upstream URL path to remove from
+                             local file paths and rewritten links, e.g.
+                             "/rocm/whl" maps "/rocm/whl/gfx90a/x.whl" to
+                             "gfx90a/x.whl". Default empty.
   NO_NIGHTLY                 "1" -> skip URLs containing "/nightly/".
                              Default "1".
   JOBS                       Concurrent download semaphore. Default "1".
@@ -144,6 +148,8 @@ if not urlbase.endswith("/"):
 if not urlbase.startswith("/"):
     urlbase = "/" + urlbase
 
+strip_prefix = os.environ.get("STRIP_PREFIX", "").rstrip("/")
+
 # if true, additionally read PyTorch releases.json / published_versions.json
 use_pytorch_releases = os.environ.get("USE_PYTORCH_RELEASES", "0") == "1"
 # if true, use PUBLISHED_VERSION_URL to get the list of URLs (only with USE_PYTORCH_RELEASES=1)
@@ -211,13 +217,23 @@ def sizeof_fmt(num: float, suffix: str = "iB") -> str:
     return "%.2f%s%s" % (num, "Y", suffix)
 
 
+def strip_local_prefix(raw_path: str) -> str:
+    if strip_prefix and (
+        raw_path == strip_prefix or raw_path.startswith(strip_prefix + "/")
+    ):
+        return raw_path[len(strip_prefix):]
+    return raw_path
+
+
 def safe_local_path(base_dir: Path, raw_path: str) -> Path:
     """Resolve `raw_path` against `base_dir` and reject path traversal.
 
-    URL path components are unquoted and joined to `base_dir`. The resolved
-    path is then required to live below `base_dir` so a hostile upstream
-    cannot escape the mirror via '..' or absolute components.
+    URL path components are unquoted and joined to `base_dir` after applying
+    STRIP_PREFIX. The resolved path is then required to live below `base_dir`
+    so a hostile upstream cannot escape the mirror via '..' or absolute
+    components.
     """
+    raw_path = strip_local_prefix(raw_path)
     while raw_path.startswith("/"):
         raw_path = raw_path[1:]
     candidate = (base_dir / raw_path).resolve()
@@ -448,7 +464,8 @@ def rewrite_index(index_resp: str, page_url: str) -> str:
                 break
         # Rebuild the URL on the local prefix, keeping query and fragment
         # (pip relies on the "#sha256=..." fragment for hash checking).
-        local = f"{prefix}{parsed.path.lstrip('/')}"
+        path = strip_local_prefix(parsed.path)
+        local = f"{prefix}{path.lstrip('/')}"
         if parsed.query:
             local += f"?{parsed.query}"
         if parsed.fragment:
