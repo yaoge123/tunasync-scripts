@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import bz2
 import hashlib
 import json
 import logging
@@ -10,11 +11,14 @@ import re
 import requests
 import subprocess
 import sys
+import tempfile
+import time
 
 from pyquery import PyQuery as pq
 from datetime import datetime, timedelta
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 
 from minio.credentials import Credentials, Static
 
@@ -34,9 +38,12 @@ else:
 
 PATH_BATCH = int(os.getenv('NIX_MIRROR_PATH_BATCH', 8192))
 THREADS = int(os.getenv('NIX_MIRROR_THREADS', 10))
+GC_THREADS = int(os.getenv('NIX_MIRROR_GC_THREADS', 32))
 DELETE_OLD = os.getenv('NIX_MIRROR_DELETE_OLD', '1') == '1'
 RETAIN_DAYS = float(os.getenv('NIX_MIRROR_RETAIN_DAYS', 30))
 CLONE_SINCE_DAYS = float(os.getenv('NIX_MIRROR_CLONE_SINCE_DAYS', 360))
+BACKFILL = os.getenv('NIX_MIRROR_BACKFILL', '0') == '1'
+BACKFILL_THREADS = int(os.getenv('NIX_MIRROR_BACKFILL_THREADS', THREADS))
 
 STORE_DIR = 'store'
 RELEASES_DIR = 'releases'
@@ -264,10 +271,72 @@ def clone_channels():
 def hash_part(path):
     return path.split('/')[-1].split('-', 1)[0]
 
+def read_release_paths(release):
+    with lzma.open(str(release / 'store-paths.xz')) as f:
+        paths = [ path.rstrip() for path in f ]
+
+    # Workaround to temporarily fix https://github.com/tuna/issues/issues/1855
+    return [
+        path
+        for path in paths
+        if b'texlive-2022-env-man' not in path
+            and b'texlive-2022-env-info' not in path
+    ]
+
+def stat_paths_chunk(store_dir_str, chunk):
+    present = []
+    missing = []
+    for path in chunk:
+        narinfo_name = f'{hash_part(path.decode())}.narinfo'
+        if os.path.isfile(os.path.join(store_dir_str, narinfo_name)):
+            present.append(path)
+        else:
+            missing.append(path)
+    return present, missing
+
+def select_alive_releases():
+    """Release dirs whose store paths stay mirrored. Shared by backfill
+    and garbage_collect so both always cover the same releases."""
+    time_threshold = datetime.now(pytz.utc) - timedelta(days=RETAIN_DAYS)
+
+    last_updated = {}
+    latest = {}
+    alive = set()
+
+    for release in (working_dir / RELEASES_DIR).iterdir():
+        # This release never finished downloading
+        if not (release / 'binary-cache-url').exists(): continue
+
+        channel = release.name.split('@')[0]
+        date_str = (release / '.released-time').read_text()
+        date_match = re.match(r'\d+-\d+-\d+ \d+:\d+:\d+', date_str)
+        assert date_match is not None, f'Release {release!r} has invalid time {date_str!r}'
+        date_str = date_match[0]
+        released_date = datetime.strptime(date_str, '%Y-%m-%d %H:%M:%S').replace(tzinfo=pytz.utc)
+
+        # Very old channel version, ignore for GC
+        if released_date < CLONE_SINCE:
+            continue
+
+        if released_date >= time_threshold:
+            alive.add(release)
+
+        if channel not in last_updated \
+            or last_updated[channel] < released_date:
+            last_updated[channel] = released_date
+            latest[channel] = release
+
+    alive.update(latest.values())
+
+    logging.info(f'  - {len(alive)} releases alive')
+
+    return sorted(alive, key=lambda release: release.name)
+
 def update_channels(channels):
     logging.info(f'- Updating binary cache')
 
     has_cache_info = False
+    all_succeeded = True
 
     for channel in channels:
         logging.info(f'  - {channel}')
@@ -363,10 +432,13 @@ def update_channels(channels):
                     channel_failure = True
 
         if channel_failure:
+            all_succeeded = False
             logging.info(f'    - Finished with errors, not updating symlink')
         else:
             chan_path_update.rename(chan_path)
             logging.info(f'    - Finished with success, symlink updated')
+
+    return all_succeeded
 
 def parse_narinfo(narinfo):
     res = {}
@@ -375,129 +447,511 @@ def parse_narinfo(narinfo):
         res[key] = value
     return res
 
+NIX_BASE32 = '0123456789abcdfghijklmnpqrsvwxyz'
+
+def nix_base32_decode(value):
+    # nix base32 prints the digest least-significant byte first
+    decoded = 0
+    for char in value:
+        decoded = decoded * 32 + NIX_BASE32.index(char)
+    return decoded.to_bytes(32, 'big')[::-1]
+
+class WrongFileHash(RuntimeError):
+    pass
+
+
+def check_file_hash(dest, narinfo):
+    # The narinfo publishes the hash of the compressed NAR as served;
+    # verify it before the narinfo referencing the NAR is published.
+    file_hash = narinfo.get('FileHash')
+    if file_hash is None:
+        return
+    algo, _, expected = file_hash.partition(':')
+    if algo != 'sha256':
+        raise RuntimeError(f'unsupported FileHash algorithm for {dest.name}: {file_hash}')
+    actual = file_sha256(dest)
+    if actual != nix_base32_decode(expected).hex():
+        raise WrongFileHash(f'Wrong hash for {dest.name}: expected {file_hash}, got sha256:{actual}')
+
+
+def nar_digest(dest, compression):
+    digest = hashlib.sha256()
+    size = 0
+
+    def consume(stream):
+        nonlocal size
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+
+    if compression == 'none':
+        with dest.open('rb') as f:
+            consume(f)
+    elif compression == 'xz':
+        with lzma.open(dest, 'rb') as f:
+            consume(f)
+    elif compression == 'bzip2':
+        with bz2.open(dest, 'rb') as f:
+            consume(f)
+    elif compression == 'zstd':
+        try:
+            process = subprocess.Popen(
+                ['zstd', '-q', '-d', '-c', str(dest)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            raise RuntimeError('zstd command is required to verify recompressed zstd NARs')
+        consume(process.stdout)
+        _, stderr = process.communicate()
+        if process.returncode != 0:
+            raise RuntimeError(f'cannot decompress {dest.name}: {stderr.decode().strip()}')
+    else:
+        raise RuntimeError(f'unsupported NAR compression for {dest.name}: {compression}')
+    return digest.hexdigest(), size
+
+
+def check_nar(dest, narinfo):
+    if narinfo.get('FileHash'):
+        try:
+            check_file_hash(dest, narinfo)
+            return
+        except WrongFileHash:
+            pass
+
+    nar_hash = narinfo.get('NarHash')
+    if not nar_hash:
+        raise RuntimeError(f'{dest.name} has neither a matching FileHash nor a NarHash')
+    algo, _, expected = nar_hash.partition(':')
+    if algo != 'sha256':
+        raise RuntimeError(f'unsupported NarHash algorithm for {dest.name}: {nar_hash}')
+    compression = narinfo.get('Compression') or 'bzip2'
+    actual, size = nar_digest(dest, compression)
+    expected_size = int(narinfo['NarSize'])
+    if actual != nix_base32_decode(expected).hex() or size != expected_size:
+        raise WrongFileHash(
+            f'Wrong NAR hash/size for {dest.name}: expected {nar_hash}/{expected_size}, '
+            f'got sha256:{actual}/{size}'
+        )
+
+
+def ensure_nar(url, dest, narinfo):
+    if dest.exists():
+        try:
+            check_nar(dest, narinfo)
+            return False
+        except WrongFileHash:
+            logging.warning(f'  - replacing corrupt existing NAR {dest.name}')
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(3):
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.backfill-', dir=dest.parent)
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            download(url, tmp)
+            check_nar(tmp, narinfo)
+            tmp.replace(dest)
+            return True
+        except WrongFileHash:
+            if attempt == 2:
+                raise
+            logging.warning(f'  - NAR hash mismatch for {dest.name}, retrying ({attempt + 1}/3)')
+        finally:
+            tmp.unlink(missing_ok=True)
+            tmp.with_name(f'.{tmp.name}.tmp').unlink(missing_ok=True)
+    raise AssertionError('unreachable')
+
+def read_source_cache(release):
+    # Like update_channels, the upstream cache is taken from the release
+    # metadata recorded at clone time; there is deliberately no fallback:
+    # a release without a usable source cache must fail instead of
+    # silently guessing one.
+    cache_file = release / '.original-binary-cache-url'
+    if not cache_file.exists():
+        raise RuntimeError(f'{release.name}: missing .original-binary-cache-url, cannot backfill')
+    cache = cache_file.read_text().strip().rstrip('/')
+    if not cache.startswith(('http://', 'https://')):
+        raise RuntimeError(f'{release.name}: invalid .original-binary-cache-url: {cache!r}')
+    return cache
+
+def backfill():
+    logging.info('- Backfilling missing narinfos from upstream caches')
+
+    started = time.monotonic()
+    alive = select_alive_releases()
+    store_dir_str = str(working_dir / STORE_DIR)
+    store_root = (working_dir / STORE_DIR).resolve()
+
+    seen = set()
+    queue = deque()
+
+    # Find the store paths of all alive releases whose narinfo is not
+    # mirrored yet, using the same release set, path filter and bounded
+    # pool as garbage_collect.
+    with ThreadPoolExecutor(max_workers=GC_THREADS) as executor:
+        future_releases = {
+            executor.submit(read_release_paths, release): release
+            for release in alive
+        }
+        release_paths = {}
+        for future in as_completed(future_releases):
+            release_paths[future_releases[future]] = future.result()
+
+        for release in alive:
+            paths = release_paths[release]
+            chunks = (
+                paths[i : i + PATH_BATCH]
+                for i in range(0, len(paths), PATH_BATCH)
+            )
+            release_new = []
+            for _, chunk_missing in executor.map(
+                lambda chunk: stat_paths_chunk(store_dir_str, chunk), chunks):
+                for path in chunk_missing:
+                    hash = hash_part(path.decode())
+                    if hash not in seen:
+                        seen.add(hash)
+                        release_new.append((hash, path.decode()))
+
+            if not release_new:
+                continue
+
+            cache = read_source_cache(release)
+            for hash, path in release_new:
+                queue.append((hash, cache, path))
+
+    logging.info(f'  - {len(queue)} alive store paths missing local narinfo')
+
+    processed = 0
+    backfilled = 0
+    nars_downloaded = 0
+    nars_existing = 0
+    refs_added = 0
+    upstream_missing = 0
+    upstream_missing_samples = []
+    upstream_invalid = 0
+    upstream_invalid_samples = []
+
+    def backfill_one(hash, cache):
+        res = http_get(f'{cache}/{hash}.narinfo')
+        if res.status_code == 404:
+            return None, None
+        res.raise_for_status()
+        narinfo = parse_narinfo(res.text)
+        if 'URL' not in narinfo:
+            raise RuntimeError(f'{cache}/{hash}.narinfo has no URL field')
+        dest = (store_root / narinfo['URL']).resolve()
+        try:
+            dest.relative_to(store_root)
+        except ValueError:
+            raise RuntimeError(f'{cache}/{hash}.narinfo has unsafe URL: {narinfo["URL"]!r}')
+        try:
+            downloaded = ensure_nar(f'{cache}/{narinfo["URL"]}', dest, narinfo)
+        except WrongFileHash:
+            logging.warning(f'  - skipping {hash}.narinfo after repeated NAR hash mismatch')
+            return None, 'hash_mismatch'
+        nar_status = 'downloaded' if downloaded else None
+        # Publish the narinfo only after its NAR is mirrored locally, so a
+        # crash can never leave a narinfo whose NAR is absent.
+        atomic_write_file(working_dir / STORE_DIR / f'{hash}.narinfo', res.text)
+        return narinfo, nar_status
+
+    # A path is queued at most once (seen); each task fetches its narinfo,
+    # downloads the NAR if needed, then publishes the narinfo and returns
+    # its References for the closure walk. Upstream 404s and isolated repeated
+    # hash mismatches stay local-absent; network and other errors abort before
+    # garbage_collect is reached. A mismatch cap catches systematic failures.
+    pending = {}
+    with ThreadPoolExecutor(max_workers=BACKFILL_THREADS) as executor:
+        while queue or pending:
+            while queue and len(pending) < BACKFILL_THREADS * 4:
+                hash, cache, path = queue.popleft()
+                future = executor.submit(backfill_one, hash, cache)
+                pending[future] = (hash, cache, path)
+
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                hash, cache, origin = pending.pop(future)
+                narinfo, nar_status = future.result()
+                processed += 1
+                if narinfo is None:
+                    if nar_status == 'hash_mismatch':
+                        upstream_invalid += 1
+                        if len(upstream_invalid_samples) < 10:
+                            upstream_invalid_samples.append(origin)
+                        if upstream_invalid > max(100, processed // 100):
+                            raise RuntimeError('upstream NAR hash mismatches exceed 1%; aborting before GC')
+                    else:
+                        upstream_missing += 1
+                        if len(upstream_missing_samples) < 10:
+                            upstream_missing_samples.append(origin)
+                else:
+                    backfilled += 1
+                    if nar_status == 'downloaded':
+                        nars_downloaded += 1
+                    else:
+                        nars_existing += 1
+                    for ref in narinfo.get('References', '').split():
+                        ref_hash = hash_part(ref)
+                        if ref_hash in seen:
+                            continue
+                        if os.path.isfile(os.path.join(store_dir_str, f'{ref_hash}.narinfo')):
+                            continue
+                        seen.add(ref_hash)
+                        refs_added += 1
+                        queue.append((ref_hash, cache, f'/nix/store/{ref}'))
+
+                if processed % 2000 == 0:
+                    logging.info(
+                        f'  - backfill progress: {processed} processed, '
+                        f'{backfilled} backfilled, {upstream_missing} missing '
+                        f'upstream, {upstream_invalid} hash mismatches, queue {len(queue)}'
+                    )
+
+    if upstream_missing:
+        logging.warning(f'  - {upstream_missing} store paths missing upstream, kept local-absent')
+        for path in upstream_missing_samples:
+            logging.warning(f'    - missing upstream: {path}')
+
+    if upstream_invalid:
+        logging.warning(f'  - {upstream_invalid} store paths have inconsistent upstream NAR hashes')
+        for path in upstream_invalid_samples:
+            logging.warning(f'    - hash mismatch upstream: {path}')
+
+    logging.info(
+        f'  - backfilled {backfilled} narinfos ({nars_downloaded} NARs '
+        f'downloaded, {nars_existing} already present), {refs_added} '
+        f'referenced paths queued, {upstream_invalid} upstream hash mismatches, '
+        f'in {time.monotonic() - started:.1f}s'
+    )
+
 def garbage_collect():
     logging.info(f'- Collecting garbage')
 
-    time_threshold = datetime.now(pytz.utc) - timedelta(days=RETAIN_DAYS)
+    sorted_alive = select_alive_releases()
 
-    last_updated = {}
-    latest = {}
-    alive = set()
+    store_dir_str = str(working_dir / STORE_DIR)
 
-    for release in (working_dir / RELEASES_DIR).iterdir():
-        # This release never finished downloading
-        if not (release / 'binary-cache-url').exists(): continue
+    releases_paths = []
+    missing_narinfo = set()
 
-        channel = release.name.split('@')[0]
-        date_str = (release / '.released-time').read_text()
-        date_match = re.match(r'\d+-\d+-\d+ \d+:\d+:\d+', date_str)
-        assert date_match is not None, f'Release {release!r} has invalid time {date_str!r}'
-        date_str = date_match[0]
-        released_date = datetime.strptime(date_str, '%Y-%m-%d %H:%M:%S').replace(tzinfo=pytz.utc)
+    # Reading and parsing millions of tiny narinfos is the bottleneck of
+    # the collection, so all reads and existence checks run in a bounded
+    # pool of worker threads. Every result is applied on this thread; any
+    # read or parse failure therefore aborts the run before the deletion
+    # sweeps below are reached.
+    with ThreadPoolExecutor(max_workers=GC_THREADS) as executor:
 
-        # Very old channel version, ignore for GC
-        if released_date < CLONE_SINCE:
-            continue
+        # Decompress the store path lists of all alive releases at once;
+        # lzma decompression releases the GIL.
+        release_paths = {}
+        future_releases = {
+            executor.submit(read_release_paths, release): release
+            for release in sorted_alive
+        }
+        for future in as_completed(future_releases):
+            release_paths[future_releases[future]] = future.result()
 
-        if released_date >= time_threshold:
-            alive.add(release)
+        # Store paths whose narinfo has never been mirrored (or was already
+        # collected) cannot take part in the closure computation: nix
+        # path-info aborts a batch when any queried path is invalid. Drop
+        # them up-front so they only affect their own files, never the
+        # files of paths that are present locally.
+        for release in sorted_alive:
+            paths = release_paths[release]
+            chunks = (
+                paths[i : i + PATH_BATCH]
+                for i in range(0, len(paths), PATH_BATCH)
+            )
+            present = []
+            for chunk_present, chunk_missing in executor.map(
+                lambda chunk: stat_paths_chunk(store_dir_str, chunk), chunks):
+                present.extend(chunk_present)
+                for path in chunk_missing:
+                    missing_narinfo.add(path.decode())
+            releases_paths.append((release, present))
 
-        if channel not in last_updated \
-            or last_updated[channel] < released_date:
-            last_updated[channel] = released_date
-            latest[channel] = release
+        if missing_narinfo:
+            logging.warning(
+                f'  - {len(missing_narinfo)} alive store paths have no local '
+                'narinfo; excluded from the closure, their nar files may be '
+                'garbage collected'
+            )
+            for path in sorted(missing_narinfo)[:10]:
+                logging.warning(f'    - missing narinfo: {path}')
 
-    alive.update(latest.values())
+        present_paths = sum(len(paths) for _, paths in releases_paths)
+        logging.info(f'  - {present_paths} alive store paths with local narinfo')
 
-    logging.info(f'  - {len(alive)} releases alive')
+        # The closure is computed by walking the References of the local
+        # narinfos. nix path-info cannot be used here: it aborts the whole
+        # invocation, printing nothing, as soon as any store path (even a
+        # mere dependency) has no local narinfo, so it would either fail
+        # this job forever or, if its errors were ignored, silently
+        # undercount the closure and delete files that are still needed.
+        closure = set()
+        closure_nar = set()
+        checked_refs = set()
 
-    closure = set()
+        def read_closure_narinfo(hash):
+            narinfo_file = f'{hash}.narinfo'
+            try:
+                with open(os.path.join(store_dir_str, narinfo_file)) as f:
+                    narinfo = parse_narinfo(f.read())
+            except Exception as e:
+                logging.error(f'  - cannot read local narinfo {narinfo_file}: {e}')
+                raise RuntimeError(f'cannot read local narinfo {narinfo_file}; aborting garbage collection')
+            if 'URL' not in narinfo:
+                logging.error(f'  - local narinfo {narinfo_file} has no URL field')
+                raise RuntimeError(f'local narinfo {narinfo_file} is unusable; aborting garbage collection')
+            return narinfo['URL'], narinfo.get('References', '').split()
 
-    for release in alive:
-        with lzma.open(str(release / 'store-paths.xz')) as f:
-            paths = [ path.rstrip() for path in f ]
+        def narinfo_exists(hash):
+            return os.path.isfile(os.path.join(store_dir_str, f'{hash}.narinfo'))
 
-        # Workaround to temporarily fix https://github.com/tuna/issues/issues/1855
-        paths = [
-            path
-            for path in paths
-            if b'texlive-2022-env-man' not in path
-                and b'texlive-2022-env-info' not in path
-        ]
+        for release, paths in releases_paths:
+            started = time.monotonic()
+            before = len(closure)
 
-        for i in range(0, len(paths), PATH_BATCH):
-            batch = paths[i : i + PATH_BATCH]
+            queue = deque()
+            for path in paths:
+                hash = hash_part(path.decode())
+                if hash not in closure:
+                    closure.add(hash)
+                    queue.append(hash)
 
-            process = subprocess.run(
-                [
-                    'nix', 'path-info',
-                    '--store', nix_store_dest,
-                    '--recursive'
-                ] + batch,
-                stdout=subprocess.PIPE
+            done = 0
+            while queue:
+                chunk = []
+                while queue and len(chunk) < PATH_BATCH:
+                    chunk.append(queue.popleft())
+                done += len(chunk)
+
+                future_hashes = {
+                    executor.submit(read_closure_narinfo, hash): hash
+                    for hash in chunk
+                }
+                candidates = []
+                candidate_hashes = set()
+                for future in as_completed(future_hashes):
+                    url, refs = future.result()
+                    closure_nar.add(url)
+                    for ref in refs:
+                        ref_hash = hash_part(ref)
+                        if ref_hash in closure \
+                            or ref_hash in checked_refs \
+                            or ref_hash in candidate_hashes:
+                            continue
+                        candidate_hashes.add(ref_hash)
+                        candidates.append((ref_hash, ref, future_hashes[future]))
+
+                if candidates:
+                    future_refs = {
+                        executor.submit(narinfo_exists, ref_hash): (ref_hash, ref, referrer)
+                        for ref_hash, ref, referrer in candidates
+                    }
+                    for future in as_completed(future_refs):
+                        ref_hash, ref, referrer = future_refs[future]
+                        if future.result():
+                            closure.add(ref_hash)
+                            queue.append(ref_hash)
+                        else:
+                            checked_refs.add(ref_hash)
+                            full_path = f'/nix/store/{ref}'
+                            if full_path not in missing_narinfo:
+                                missing_narinfo.add(full_path)
+                                logging.warning(f'    - missing narinfo: {full_path} (referenced by {referrer}.narinfo)')
+
+                logging.info(f'    - closure of {release.name}: {done} processed, queue {len(queue)}, closure {len(closure)}')
+
+            logging.info(f'  - {release.name}: closure {len(closure)} (+{len(closure) - before}) in {time.monotonic() - started:.1f}s')
+
+        if not closure and sorted_alive:
+            raise RuntimeError(
+                f'closure of {len(sorted_alive)} alive releases is empty; '
+                'aborting garbage collection to avoid deleting the whole store'
             )
 
-            for path in process.stdout.decode().splitlines():
-                closure.add(hash_part(path))
+        if missing_narinfo:
+            logging.warning(
+                f'  - total {len(missing_narinfo)} alive store paths without '
+                'local narinfo were excluded from the closure'
+            )
 
-    logging.info(f'  - {len(closure)} narinfo files in closure')
+        logging.info(f'  - {len(closure)} narinfo files in closure')
+        logging.info(f'  - {len(closure_nar)} nar files in closure')
 
-    closure_nar = set()
+        deleted_narinfo = 0
+        deleted_nar = 0
 
-    for hash in closure:
-        narinfo_path = working_dir / STORE_DIR / f'{hash}.narinfo'
-        narinfo = narinfo_path.read_text()
-        narinfo = parse_narinfo(narinfo)
-        closure_nar.add(narinfo['URL'])
+        # Delete files that are not in the closure. The narinfo sweep reads
+        # the URLs of unreachable files with the same bounded pool; the
+        # deletions themselves are cheap unlinks and stay on this thread.
+        def read_narinfo_url(narinfo_path):
+            with open(narinfo_path) as f:
+                return parse_narinfo(f.read())['URL']
 
-    logging.info(f'  - {len(closure_nar)} nar files in closure')
+        def delete_unreachable(future, narinfo_path):
+            url = future.result()
+            try:
+                os.unlink(narinfo_path)
+            except OSError:
+                pass
+            try:
+                os.unlink(os.path.join(store_dir_str, url))
+            except OSError:
+                pass
 
-    deleted_narinfo = 0
-    deleted_nar = 0
+        pending = deque()
 
-    for path in (working_dir / STORE_DIR).iterdir():
-        if not path.name.endswith('.narinfo'):
-            continue
+        with os.scandir(store_dir_str) as entries:
+            for entry in entries:
+                if not entry.name.endswith('.narinfo'):
+                    continue
 
-        hash = path.name.split('.narinfo', 1)[0]
-        if hash in closure:
-            continue
+                hash = entry.name.split('.narinfo', 1)[0]
+                if hash in closure:
+                    continue
 
-        deleted_narinfo += 1
+                deleted_narinfo += 1
+
+                if not DELETE_OLD:
+                    continue
+
+                pending.append(
+                    (executor.submit(read_narinfo_url, entry.path), entry.path)
+                )
+
+                if len(pending) >= GC_THREADS * 4:
+                    delete_unreachable(*pending.popleft())
+
+        while pending:
+            delete_unreachable(*pending.popleft())
+
+        with os.scandir(os.path.join(store_dir_str, 'nar')) as entries:
+            for entry in entries:
+                if f'nar/{entry.name}' in closure_nar:
+                    continue
+
+                deleted_nar += 1
+
+                if DELETE_OLD:
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
 
         if DELETE_OLD:
-            narinfo = parse_narinfo(path.read_text())
-            try:
-                path.unlink()
-            except:
-                pass
-            try:
-                (working_dir / STORE_DIR / narinfo['URL']).unlink()
-            except:
-                pass
-
-    for path in (working_dir / STORE_DIR / 'nar').iterdir():
-        if f'nar/{path.name}' in closure_nar:
-            continue
-
-        deleted_nar += 1
-
-        if DELETE_OLD:
-            try:
-                path.unlink()
-            except:
-                pass
-
-    if DELETE_OLD:
-        logging.info(f'  - {deleted_narinfo} narinfo files deleted')
-        logging.info(f'  - {deleted_nar} nar files deleted')
-    else:
-        logging.info(f'  - {deleted_narinfo} narinfo files unreachable')
-        logging.info(f'  - {deleted_nar} nar files unreachable')
+            logging.info(f'  - {deleted_narinfo} narinfo files deleted')
+            logging.info(f'  - {deleted_nar} nar files deleted')
+        else:
+            logging.info(f'  - {deleted_narinfo} narinfo files unreachable')
+            logging.info(f'  - {deleted_nar} nar files unreachable')
 
 if __name__ == '__main__':
+    if BACKFILL:
+        backfill()
     garbage_collect()
     channels = clone_channels()
-    update_channels(channels)
-    if failure:
+    channels_succeeded = update_channels(channels)
+    if failure or not channels_succeeded:
         sys.exit(1)
