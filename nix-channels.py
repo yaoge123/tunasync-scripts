@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import bz2
+import certifi
 import hashlib
+import http.client
 import json
 import logging
 import lzma
@@ -9,10 +11,12 @@ import os
 import pytz
 import re
 import requests
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib3
 
 from pyquery import PyQuery as pq
 from datetime import datetime, timedelta
@@ -54,6 +58,23 @@ RELEASES_DIR = 'releases'
 # [1]: https://discourse.nixos.org/t/announcement-moving-nixos-org-to-netlify/6212
 CLONE_SINCE = datetime.now(pytz.utc) - timedelta(days=CLONE_SINCE_DAYS)
 TIMEOUT = 60
+
+NIX_CONNECT_TIMEOUT = 15
+NIX_STALLED_DOWNLOAD_TIMEOUT = 60
+NIX_DOWNLOAD_ATTEMPTS = 3
+NIX_PATH_INFO_ATTEMPTS = 3
+
+S3_CONNECT_TIMEOUT = 30
+S3_READ_TIMEOUT = 60
+S3_ATTEMPTS = 3
+
+S3_TRANSIENT_ERRORS = (
+    urllib3.exceptions.HTTPError,
+    ConnectionError,
+    TimeoutError,
+    ssl.SSLError,
+    http.client.HTTPException,
+)
 
 working_dir = Path(WORKING_DIR)
 
@@ -146,16 +167,58 @@ def download(url, dest):
     download_dest.rename(dest)
 
 credentials = Credentials(provider=Static())
-client = minio.Minio('s3.amazonaws.com', credentials=credentials)
+s3_client_class = urllib3.PoolManager
+s3_client_args = []
+s3_proxy = requests.utils.get_environ_proxies('https://s3.amazonaws.com').get('https')
+if s3_proxy:
+    s3_client_class = urllib3.ProxyManager
+    s3_client_args = [s3_proxy]
+
+s3_http_client = s3_client_class(
+    *s3_client_args,
+    timeout=urllib3.Timeout(connect=S3_CONNECT_TIMEOUT, read=S3_READ_TIMEOUT),
+    retries=Retry(
+        total=2,
+        backoff_factor=0.5,
+        status_forcelist=[500, 502, 503, 504],
+        allowed_methods=frozenset(['GET', 'HEAD']),
+    ),
+    cert_reqs='CERT_REQUIRED',
+    ca_certs=os.environ.get('SSL_CERT_FILE') or certifi.where(),
+)
+client = minio.Minio(
+    's3.amazonaws.com',
+    credentials=credentials,
+    http_client=s3_http_client,
+)
+
+def s3_retry(func, description):
+    for attempt in range(1, S3_ATTEMPTS + 1):
+        try:
+            return func()
+        except S3_TRANSIENT_ERRORS as e:
+            if attempt == S3_ATTEMPTS:
+                raise
+            delay = 2 * attempt
+            logging.warning(
+                f'  - S3 {description} failed ({type(e).__name__}: {str(e)[:200]}), '
+                f'retrying in {delay}s ({attempt}/{S3_ATTEMPTS - 1})'
+            )
+            time.sleep(delay)
 
 def get_channels():
+    objects = s3_retry(
+        lambda: list(client.list_objects_v2('nix-channels')),
+        'list_objects_v2',
+    )
     return [
         (x.object_name, x.last_modified)
-        for x in client.list_objects_v2('nix-channels')
+        for x in objects
         if re.fullmatch(r'(nixos|nixpkgs)-.+[^/]', x.object_name)
     ]
 
 def clone_channels():
+    global failure
     logging.info(f'- Fetching channels')
 
     channels_to_update = []
@@ -169,8 +232,24 @@ def clone_channels():
         if chan_updated < CLONE_SINCE:
             continue
 
-        chan_obj = client.get_object('nix-channels', channel)
-        chan_location = chan_obj.headers['x-amz-website-redirect-location']
+        try:
+            chan_obj = s3_retry(
+                lambda: client.get_object('nix-channels', channel),
+                f'get_object {channel}',
+            )
+        except S3_TRANSIENT_ERRORS as e:
+            failure = True
+            logging.error(
+                f'  - Failed to get {channel} from S3 after {S3_ATTEMPTS} attempts: '
+                f'{type(e).__name__}: {str(e)[:200]}'
+            )
+            continue
+
+        try:
+            chan_location = chan_obj.headers['x-amz-website-redirect-location']
+        finally:
+            if hasattr(chan_obj, 'release_conn'):
+                chan_obj.release_conn()
 
         chan_release = chan_location.split('/')[-1]
 
@@ -245,7 +324,6 @@ def clone_channels():
 
                 download(f'{chan_location}/{file_name}', release_path / dest)
                 if file_sha256(release_path / dest) != file_hash:
-                    global failure
                     failure = True
 
                     has_hash_fail = True
@@ -332,6 +410,53 @@ def select_alive_releases():
 
     return sorted(alive, key=lambda release: release.name)
 
+def nix_path_info(upstream_binary_cache, batch, context):
+    cmd = [
+        'nix', 'path-info',
+        '--store', upstream_binary_cache,
+        '--option', 'connect-timeout', str(NIX_CONNECT_TIMEOUT),
+        '--option', 'stalled-download-timeout', str(NIX_STALLED_DOWNLOAD_TIMEOUT),
+        '--option', 'download-attempts', str(NIX_DOWNLOAD_ATTEMPTS),
+        '--recursive', '--json'
+    ] + batch
+
+    for attempt in range(1, NIX_PATH_INFO_ATTEMPTS + 1):
+        process = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if process.returncode == 0:
+            try:
+                return json.loads(process.stdout)
+            except ValueError as e:
+                reason = f'invalid JSON output: {e}'
+                stderr_summary = ''
+        else:
+            reason = f'exit status {process.returncode}'
+            stderr_text = process.stderr.decode('utf-8', errors='replace')
+            lines = [line for line in stderr_text.splitlines() if line.strip()]
+            stderr_summary = '\n'.join(f'      {line}' for line in lines[-10:])[-2000:]
+
+        if attempt < NIX_PATH_INFO_ATTEMPTS:
+            delay = 5 * attempt
+            logging.warning(
+                f'    - nix path-info failed for {context} ({reason}), '
+                f'retrying in {delay}s ({attempt}/{NIX_PATH_INFO_ATTEMPTS - 1})'
+            )
+            if stderr_summary:
+                logging.warning(f'    - stderr tail:\n{stderr_summary}')
+            time.sleep(delay)
+        else:
+            logging.error(
+                f'    - nix path-info failed for {context} '
+                f'after {NIX_PATH_INFO_ATTEMPTS} attempts ({reason})'
+            )
+            if stderr_summary:
+                logging.error(f'    - stderr tail:\n{stderr_summary}')
+
+    return None
+
 def update_channels(channels):
     logging.info(f'- Updating binary cache')
 
@@ -380,30 +505,24 @@ def update_channels(channels):
 
         for i in range(0, len(paths), PATH_BATCH):
             batch = paths[i : i + PATH_BATCH]
-            process = subprocess.run(
-                [
-                    'nix', 'path-info',
-                    '--store', upstream_binary_cache,
-                    '--recursive', '--json'
-                ] + batch,
-                stdout=subprocess.PIPE
+            infos = nix_path_info(
+                upstream_binary_cache,
+                batch,
+                context=f'{channel} batch {i // PATH_BATCH + 1} ({len(batch)} paths)',
             )
-            if process.returncode != 0:
+            if infos is None:
                 channel_failure = True
-                logging.info(f'    - Error status: {process.returncode}')
                 break
-            else:
-                infos = json.loads(process.stdout)
-                for info in infos:
-                    ha = hash_part(info['path'])
-                    one_todo = [
-                        name
-                        for name in [info['url'], f'{ha}.narinfo']
-                        if name not in seen_paths
-                    ]
-                    seen_paths.update(one_todo)
-                    if one_todo:
-                        todo.append(one_todo)
+            for info in infos:
+                ha = hash_part(info['path'])
+                one_todo = [
+                    name
+                    for name in [info['url'], f'{ha}.narinfo']
+                    if name not in seen_paths
+                ]
+                seen_paths.update(one_todo)
+                if one_todo:
+                    todo.append(one_todo)
         else:
             logging.info(f'    - {len(todo)} paths to download')
 
