@@ -15,6 +15,8 @@ API_URL = 'https://www.php.net/releases/index.php'
 DIST_URL = 'https://www.php.net/distributions/'
 TIMEOUT = 120
 RETRIES = 3
+API_TIMEOUT = 20
+API_RETRIES = 3
 # Patch releases to fetch per supported line; without max the API returns
 # only the latest patch release of the line.
 MAX_PER_LINE = 10
@@ -44,7 +46,23 @@ def get_json(url):
     # and new releases are seen immediately.
     url += ('&' if '?' in url else '?') + f'_={int(time.time())}'
     req = urllib.request.Request(url, headers={'User-Agent': UA})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+    last_error = None
+    for attempt in range(1, API_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=API_TIMEOUT) as r:
+                return json.load(r)
+        except Exception as e:
+            last_error = e
+            print(f'WARN: metadata attempt {attempt}/{API_RETRIES} '
+                  f'failed: {e}', flush=True)
+            if attempt < API_RETRIES:
+                time.sleep(2)
+    proxy = os.environ.get('PHP_SYNC_METADATA_PROXY')
+    if not proxy:
+        raise last_error
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
+    with opener.open(req, timeout=API_TIMEOUT) as r:
         return json.load(r)
 
 
