@@ -168,6 +168,7 @@ def download_repodata(url: str, path: Path) -> int:
     for i in oldfiles - newfiles:
         logger.info(f"Deleting old files: {i}")
         i.unlink()
+    return 0
 
 
 def check_args(prop: str, lst: List[str]):
@@ -307,7 +308,8 @@ enabled=1
 
             path.mkdir(exist_ok=True)
             if args.download_repodata:
-                download_repodata(url, path)
+                if download_repodata(url, path) != 0:
+                    failed.append((name, arch))
             else:
                 shutil.rmtree(path / ".repodata", True)
                 cmd_args = [
@@ -335,6 +337,7 @@ enabled=1
             with open(REPO_SIZE_FILE, "a") as fd:
                 total_size = sum([r[0] for r in REPO_STAT.values()])
                 fd.write(f"+{total_size}")
+    return 0
 
 
 if __name__ == "__main__":
