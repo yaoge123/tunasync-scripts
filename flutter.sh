@@ -9,14 +9,22 @@ CURL_RETRY_ATTEMPTS="${FLUTTER_CURL_RETRY_ATTEMPTS:-3}"
 CURL_RETRY_DELAY="${FLUTTER_CURL_RETRY_DELAY:-5}"
 cur_engine_list="${FLUTTER_CUR_ENGINE_LIST:-/tmp/cur_engine_list.txt}"
 
+declare -a FAILED_STAGES=()
+
 mkdir "${DEST_DIR}/dart-archive/channels/stable/release" \
     "${DEST_DIR}/${FLUTTER_INFRA_BUCKET}/releases" \
     2>/dev/null || true
 
-gsutil rsync -d -C -r -x '(1\..+/|\d{5}/|.+/api-docs)' gs://dart-archive/channels/stable/release \
-    "${DEST_DIR}/dart-archive/channels/stable/release"
-gsutil rsync -d -C -r -x '(dev|beta)' gs://${FLUTTER_INFRA_BUCKET}/releases \
-    "${DEST_DIR}/${FLUTTER_INFRA_BUCKET}/releases"
+if ! gsutil rsync -d -C -r -x '(1\..+/|\d{5}/|.+/api-docs)' gs://dart-archive/channels/stable/release \
+    "${DEST_DIR}/dart-archive/channels/stable/release"; then
+    echo "ERROR: rsync failed for gs://dart-archive/channels/stable/release" >&2
+    FAILED_STAGES+=("dart-archive/channels/stable/release")
+fi
+if ! gsutil rsync -d -C -r -x '(dev|beta)' gs://${FLUTTER_INFRA_BUCKET}/releases \
+    "${DEST_DIR}/${FLUTTER_INFRA_BUCKET}/releases"; then
+    echo "ERROR: rsync failed for gs://${FLUTTER_INFRA_BUCKET}/releases" >&2
+    FAILED_STAGES+=("${FLUTTER_INFRA_BUCKET}/releases")
+fi
 
 : > "$cur_engine_list"
 declare -A ENGINE_LISTED=()
@@ -132,26 +140,72 @@ fi
 if [[ ${#ENGINE_FAILED[@]} -gt 0 ]]; then
     echo "ERROR: rsync failed for engines: ${!ENGINE_FAILED[*]}" >&2
 fi
-if [[ "$engine_sync_failed" -ne 0 || ${#ENGINE_FAILED[@]} -gt 0 ]]; then
-    echo "ERROR: engine sync incomplete, aborting before cleanup to avoid accidental deletion" >&2
+if [[ ${#FAILED_STAGES[@]} -gt 0 ]]; then
+    echo "ERROR: rsync failed for stages: ${FAILED_STAGES[*]}" >&2
+fi
+if [[ "$engine_sync_failed" -ne 0 || ${#ENGINE_FAILED[@]} -gt 0 || ${#FAILED_STAGES[@]} -gt 0 ]]; then
+    echo "ERROR: sync incomplete, aborting before cleanup to avoid accidental deletion" >&2
     exit 1
 fi
 
-find "${DEST_DIR}/${FLUTTER_INFRA_BUCKET}/flutter" -maxdepth 1 -mindepth 1 -mtime +90 | while IFS= read -r line; do
-    # $line looks like '/xxx/flutter/flutter_infra_release/flutter/ca7623eb39d74a8cbdd095fcc7db398267b6928f'
-    version=${line##*/}
-    if grep -qxF -- "$version" "$cur_engine_list"; then
-        continue
-    fi
-    echo "Removing $line"
-    rm -rf "$line"
-done
+# Match only directory names produced by failed engine.version downloads (429 / XML / HTML error bodies).
+is_error_artifact_name() {
+    local name="$1"
+    [[ "$name" == *$'\n'* ]] || return 1
+    case "$name" in
+        *"<?xml"*|*"<!DOCTYPE"*|*"<Error>"*|*"Too Many Requests"*) return 0 ;;
+    esac
+    return 1
+}
 
-for path in "${FLUTTER_INFRA_BUCKET}/ios-usb-dependencies" \
-            "${FLUTTER_INFRA_BUCKET}/flutter/fonts" \
+flutter_dir="${DEST_DIR}/${FLUTTER_INFRA_BUCKET}/flutter"
+if [[ -d "$flutter_dir" ]]; then
+    while IFS= read -r -d '' path; do
+        version=${path##*/}
+        if [[ "$version" =~ ^[0-9a-f]{40}$ ]]; then
+            if grep -qxF -- "$version" "$cur_engine_list"; then
+                continue
+            fi
+            if [[ -z $(find "$path" -maxdepth 0 -mtime +90 -print -quit) ]]; then
+                continue
+            fi
+        elif ! is_error_artifact_name "$version"; then
+            continue
+        fi
+        if [[ "${FLUTTER_CLEANUP_DRY_RUN:-0}" == "1" ]]; then
+            echo "Would remove $path"
+        else
+            echo "Removing $path"
+            if ! rm -rf -- "$path"; then
+                echo "ERROR: failed to remove $path" >&2
+                exit 1
+            fi
+        fi
+    done < <(find "$flutter_dir" -maxdepth 1 -mindepth 1 -type d -print0)
+fi
+
+IOS_USB_EXCLUDE='^$|.*/$|.*//.*|.*/[0-9a-f]{40}$|^(ios-deploy|libimobiledevice|libplist|libtasn1|usbmuxd)/[^/]+$'
+path="${FLUTTER_INFRA_BUCKET}/ios-usb-dependencies"
+mkdir -p "${DEST_DIR}/$path" 2>/dev/null || true
+# Exclude non-empty '/' placeholders, '//' keys and bare 40-hex objects that collide with subdirs;
+# keep the last alternative matching only dst-local legacy '<pkg>/<file>.zip' paths so -d preserves them.
+if ! gsutil rsync -d -C -r -x "$IOS_USB_EXCLUDE" "gs://$path" "${DEST_DIR}/$path"; then
+    echo "ERROR: rsync failed for gs://$path" >&2
+    FAILED_STAGES+=("$path")
+fi
+
+for path in "${FLUTTER_INFRA_BUCKET}/flutter/fonts" \
             "${FLUTTER_INFRA_BUCKET}/gradle-wrapper" \
             "download.flutter.io"
 do
     mkdir -p "${DEST_DIR}/$path" 2>/dev/null || true
-    gsutil rsync -d -C -r "gs://$path" "${DEST_DIR}/$path"
+    if ! gsutil rsync -d -C -r "gs://$path" "${DEST_DIR}/$path"; then
+        echo "ERROR: rsync failed for gs://$path" >&2
+        FAILED_STAGES+=("$path")
+    fi
 done
+
+if [[ ${#FAILED_STAGES[@]} -gt 0 ]]; then
+    echo "ERROR: rsync failed for stages: ${FAILED_STAGES[*]}" >&2
+    exit 1
+fi
