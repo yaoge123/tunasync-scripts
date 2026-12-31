@@ -30,6 +30,9 @@ logger.addHandler(handler)
 
 REPO_SIZE_FILE = os.getenv("REPO_SIZE_FILE", "")
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "1800"))
+PROBE_CONNECT_TIMEOUT = float(os.getenv("YUM_SYNC_PROBE_CONNECT_TIMEOUT", "30"))
+PROBE_READ_TIMEOUT = float(os.getenv("YUM_SYNC_PROBE_READ_TIMEOUT", "60"))
+HTTP_NOT_FOUND_STATUSES = {404, 410}
 REPO_STAT = {}
 
 
@@ -184,6 +187,38 @@ def substitute_vars(s: str, vardict: Dict[str, str]) -> str:
     return s
 
 
+def probe_repo(url: str) -> str:
+    probe_url = url + ("" if url.endswith("/") else "/") + "repodata/repomd.xml"
+    try:
+        r = requests.get(
+            probe_url, timeout=(PROBE_CONNECT_TIMEOUT, PROBE_READ_TIMEOUT)
+        )
+    except Exception as e:
+        logger.error(f"Failed to probe {probe_url}: {e}")
+        return "fail"
+
+    if r.status_code in HTTP_NOT_FOUND_STATUSES:
+        logger.info(f"Repo {probe_url} not found upstream ({r.status_code}), skip")
+        return "skip"
+    if r.status_code == 403:
+        logger.warning(
+            f"{probe_url} -> 403 (access forbidden, not missing), let reposync verify"
+        )
+        return "sync"
+    if not 200 <= r.status_code < 300:
+        logger.error(f"Failed to probe {probe_url}: HTTP {r.status_code}")
+        return "fail"
+
+    try:
+        root = ET.fromstring(r.content)
+        if not root.tag.endswith("repomd"):
+            raise ValueError(f"unexpected root tag {root.tag!r}")
+    except Exception as e:
+        logger.error(f"Invalid repomd.xml from {probe_url}: {e}")
+        return "fail"
+    return "sync"
+
+
 def main():
 
     parser = argparse.ArgumentParser()
@@ -242,17 +277,11 @@ def main():
 
                 name = substitute_vars(args.repo_name, vardict)
                 url = substitute_vars(args.base_url, vardict)
-                try:
-                    probe_url = (
-                        url + ("" if url.endswith("/") else "/") + "repodata/repomd.xml"
-                    )
-                    r = requests.head(probe_url, timeout=(30, 60))
-                    if r.status_code < 400 or r.status_code == 403:
-                        yield (name, url)
-                    else:
-                        logger.warning(f"{probe_url} -> {r.status_code}")
-                except:
-                    traceback.print_exc()
+                probe_result = probe_repo(url)
+                if probe_result == "sync":
+                    yield (name, url)
+                elif probe_result == "fail":
+                    failed.append((name, arch))
 
     for arch in arch_list:
         repo_entries = []
@@ -281,7 +310,6 @@ enabled=1
 
         if len(repo_entries) == 0:
             logger.info("Nothing to sync")
-            failed.append(("", arch))
             continue
 
         for name, url, path in repo_entries:
