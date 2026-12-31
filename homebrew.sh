@@ -1,4 +1,6 @@
 #!/bin/bash
+set -euo pipefail
+
 function repo_init() {
 	UPSTREAM=$1
 	WORKING_DIR=$2
