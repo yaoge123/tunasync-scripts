@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import tempfile
 import time
 import traceback
 from email.utils import parsedate_to_datetime
@@ -50,6 +51,8 @@ OS_TEMPLATE = {
     "debian-latest": ["trixie"],
 }
 ARCH_NO_PKGIDX = ["dep11", "i18n", "cnf", "neon"]
+SUPPORTED_PACKAGES_SUFFIXES = ["", ".gz", ".bz2", ".xz"]
+HTTP_NOT_FOUND_STATUSES = {404, 410}
 MAX_RETRY = int(os.getenv("MAX_RETRY", "3"))
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "1800"))
 CONNECT_TIMEOUT = int(os.getenv("APT_SYNC_CONNECT_TIMEOUT", "30"))
@@ -84,17 +87,21 @@ def replace_os_template(os_list: List[str]) -> List[str]:
     return ret
 
 
-def check_and_download(url: str, dst_file: Path, caching=False) -> int:
+def _download_with_status(
+    url: str, dst_file: Path, caching=False
+) -> Tuple[int, Optional[int]]:
+    http_status = None
     try:
         if caching:
             if url in download_cache:
                 logger.info(f"Using cached content: {url}")
                 with dst_file.open("wb") as f:
                     f.write(download_cache[url])
-                return 0
+                return 0, 200
             download_cache[url] = bytes()
         start = time.time()
         with requests.get(url, stream=True, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT)) as r:
+            http_status = r.status_code
             r.raise_for_status()
             if "last-modified" in r.headers:
                 remote_ts = parsedate_to_datetime(
@@ -115,14 +122,18 @@ def check_and_download(url: str, dst_file: Path, caching=False) -> int:
                         download_cache[url] += chunk
             if remote_ts is not None:
                 os.utime(dst_file, (remote_ts, remote_ts))
-        return 0
+        return 0, http_status
     except BaseException as e:
         logger.error(f"Error occurred: {e}")
         if dst_file.is_file():
             dst_file.unlink()
         if url in download_cache:
             del download_cache[url]
-    return 1
+    return 1, http_status
+
+
+def check_and_download(url: str, dst_file: Path, caching=False) -> int:
+    return _download_with_status(url, dst_file, caching=caching)[0]
 
 
 def mkdir_with_dot_tmp(folder: Path) -> Tuple[Path, Path]:
@@ -149,6 +160,110 @@ def move_files_in(src: Path, dst: Path):
         logger.info(f"{src} is empty")
 
 
+def parse_sha256_entries(
+    lines: List[str],
+) -> Optional[List[Tuple[str, int, str]]]:
+    entries = []
+    in_sha256 = False
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if not in_sha256:
+            if line.startswith("SHA256:"):
+                in_sha256 = True
+            continue
+        if not line.strip() or not line.startswith((" ", "\t")):
+            break
+        fields = line.split()
+        if len(fields) != 3 or len(fields[0]) != 64 or not fields[1].isdigit():
+            raise ValueError(f"Malformed SHA256 entry: {line}")
+        entries.append((fields[0], int(fields[1]), fields[2]))
+    if not in_sha256:
+        return None
+    return entries
+
+
+def parse_inrelease_sha256_entries(
+    content: bytes,
+) -> Optional[List[Tuple[str, int, str]]]:
+    lines = content.decode("utf-8").splitlines()
+    if not lines or not lines[0].startswith("-----BEGIN PGP SIGNED MESSAGE-----"):
+        raise ValueError("InRelease is not a clearsigned message")
+    if "" not in lines:
+        raise ValueError("InRelease has no header separator")
+    payload = []
+    for line in lines[lines.index("") + 1 :]:
+        if line.startswith("-----BEGIN PGP SIGNATURE-----"):
+            break
+        if line.startswith("- "):
+            line = line[2:]
+        payload.append(line)
+    return parse_sha256_entries(payload)
+
+
+def snapshot_dist_indexes(dists_dir: Path) -> Path:
+    snapshot_dir = Path(
+        tempfile.mkdtemp(prefix=".apt-sync-snapshot-", dir=dists_dir.parent)
+    )
+    if not dists_dir.is_dir():
+        return snapshot_dir
+    for root, dirs, files in os.walk(dists_dir):
+        dirs[:] = [d for d in dirs if d != ".tmp"]
+        for name in files:
+            src = Path(root) / name
+            rel = src.relative_to(dists_dir)
+            if ".tmp" in rel.parts or name.endswith(".deb"):
+                continue
+            dst = snapshot_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+    return snapshot_dir
+
+
+def restore_dist_indexes(snapshot_dir: Path, dists_dir: Path):
+    snapshot_files = set()
+    for root, _, files in os.walk(snapshot_dir):
+        for name in files:
+            snapshot_files.add((Path(root) / name).relative_to(snapshot_dir))
+
+    if dists_dir.is_dir():
+        for root, _, files in os.walk(dists_dir, topdown=False):
+            rel_dir = Path(root).relative_to(dists_dir)
+            if ".tmp" in rel_dir.parts:
+                continue
+            for name in files:
+                current = Path(root) / name
+                rel = current.relative_to(dists_dir)
+                if name.endswith(".deb") or rel in snapshot_files:
+                    continue
+                logger.info(f"Removing index published during failed run: {current}")
+                current.unlink()
+            if rel_dir.parts:
+                try:
+                    Path(root).rmdir()
+                except OSError:
+                    pass
+
+    for rel in snapshot_files:
+        snap = snapshot_dir / rel
+        dst = dists_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            if dst.exists() and os.path.samefile(snap, dst):
+                continue
+            dst.unlink()
+        try:
+            os.link(snap, dst)
+        except OSError:
+            shutil.copy2(snap, dst)
+    try:
+        dists_dir.rmdir()
+    except OSError:
+        pass
+
+
 def apt_mirror(
     base_url: str,
     dist: str,
@@ -167,120 +282,192 @@ def apt_mirror(
 
     # download Release files
     dist_dir, dist_tmp_dir = mkdir_with_dot_tmp(dest_base_dir / "dists" / dist)
-    check_and_download(
+    inrelease_rc, inrelease_status = _download_with_status(
         f"{base_url}/dists/{dist}/InRelease", dist_tmp_dir / "InRelease", caching=True
     )
-    if (
-        check_and_download(
-            f"{base_url}/dists/{dist}/Release", dist_tmp_dir / "Release", caching=True
-        )
-        != 0
-    ):
+    release_rc, release_status = _download_with_status(
+        f"{base_url}/dists/{dist}/Release", dist_tmp_dir / "Release", caching=True
+    )
+    if release_rc != 0:
         logger.error("Invalid Repository")
-        if not (dist_dir / "Release").is_file():
+        if (
+            release_status in HTTP_NOT_FOUND_STATUSES
+            and not (dist_dir / "Release").is_file()
+        ):
             logger.warning(
-                f"{dist_dir/'Release'} never existed, upstream may not provide packages for {dist}, ignore this error"
+                f"{dist_dir/'Release'} never existed and upstream returns {release_status}, ignore this nonexistent dist"
             )
             return 0
         return 1
-    check_and_download(
+    gpg_rc, gpg_status = _download_with_status(
         f"{base_url}/dists/{dist}/Release.gpg",
         dist_tmp_dir / "Release.gpg",
         caching=True,
     )
 
+    # Currently only support SHA-256 checksum, because
+    # "Clients may not use the MD5Sum and SHA1 fields for security purposes, and must require a SHA256 or a SHA512 field."
+    # from https://wiki.debian.org/DebianRepository/Format#A.22Release.22_files
+    release_file = dist_tmp_dir / "Release"
+    try:
+        with open(release_file, "r", encoding="utf-8") as fd:
+            release_entries = parse_sha256_entries(fd.readlines())
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        logger.error(f"Failed to parse Release: {e}")
+        return 1
+    if not release_entries:
+        logger.error("Cannot find SHA-256 checksum")
+        return 1
+
+    has_fresh_inrelease = inrelease_rc == 0
+    has_fresh_gpg = gpg_rc == 0
+    if has_fresh_inrelease:
+        try:
+            inrelease_entries = parse_inrelease_sha256_entries(
+                (dist_tmp_dir / "InRelease").read_bytes()
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as e:
+            logger.error(f"Failed to parse InRelease: {e}")
+            return 1
+        release_sha_map = {fn: (sha, size) for sha, size, fn in release_entries}
+        inrelease_sha_map = (
+            {fn: (sha, size) for sha, size, fn in inrelease_entries}
+            if inrelease_entries is not None
+            else None
+        )
+        if inrelease_sha_map != release_sha_map:
+            logger.error("InRelease checksums do not match Release")
+            return 1
+
+    if not has_fresh_inrelease and inrelease_status not in HTTP_NOT_FOUND_STATUSES:
+        logger.error(f"Failed to download InRelease (status {inrelease_status})")
+        return 1
+    if not has_fresh_gpg and gpg_status not in HTTP_NOT_FOUND_STATUSES:
+        logger.error(f"Failed to download Release.gpg (status {gpg_status})")
+        return 1
+    if not has_fresh_inrelease and not has_fresh_gpg:
+        if (dist_dir / "InRelease").is_file() or (dist_dir / "Release.gpg").is_file():
+            logger.error(
+                "Upstream provides neither InRelease nor Release.gpg, refusing to drop existing signatures"
+            )
+            return 1
+        logger.warning(
+            "Upstream provides neither InRelease nor Release.gpg, syncing unsigned repository"
+        )
+
     comp_dir, comp_tmp_dir = mkdir_with_dot_tmp(dist_dir / repo)
 
     # load Package Index URLs from the Release file
-    release_file = dist_tmp_dir / "Release"
     arch_dir = arch if arch in ARCH_NO_PKGIDX else f"binary-{arch}"
     pkgidx_dir, pkgidx_tmp_dir = mkdir_with_dot_tmp(comp_dir / arch_dir)
-    with open(release_file, "r") as fd:
-        pkgidx_content = None
-        cnt_start = False
-        for line in fd:
-            if cnt_start:
-                fields = line.split()
-                if (
-                    len(fields) != 3 or len(fields[0]) != 64
-                ):  # 64 is SHA-256 checksum length
-                    break
-                checksum, filesize, filename = tuple(fields)
-                if (
-                    filename.startswith(f"{repo}/{arch_dir}/")
-                    or filename.startswith(f"{repo}/Contents-{arch}")
-                    or filename.startswith(f"Contents-{arch}")
-                ):
-                    fn = Path(filename)
-                    if len(fn.parts) <= 3:
-                        # Contents-amd64.gz
-                        # main/Contents-amd64.gz
-                        # main/binary-all/Packages
-                        pkgidx_file = dist_dir / fn.parent / ".tmp" / fn.name
-                    else:
-                        # main/dep11/by-hash/MD5Sum/0af5c69679a24671cfd7579095a9cb5e
-                        # deep_tmp_dir is in pkgidx_tmp_dir hence no extra garbage collection needed
-                        deep_tmp_dir = (
-                            dist_dir
-                            / Path(fn.parts[0])
-                            / Path(fn.parts[1])
-                            / ".tmp"
-                            / Path("/".join(fn.parts[2:-1]))
-                        )
-                        deep_tmp_dir.mkdir(parents=True, exist_ok=True)
-                        pkgidx_file = deep_tmp_dir / fn.name
-                else:
-                    logger.warning(f"Ignore the file {filename}")
-                    continue
-                pkglist_url = f"{base_url}/dists/{dist}/{filename}"
-                if check_and_download(pkglist_url, pkgidx_file) != 0:
-                    logger.error(f"Failed to download: {pkglist_url}")
-                    continue
+    arch_base = Path(repo) / arch_dir
+    expected_pkg_names = set()
+    packages_to_parse = []
+    declared_packages_for_arch = False
 
-                with pkgidx_file.open("rb") as t:
-                    content = t.read()
-                if len(content) != int(filesize):
-                    logger.error(f"Invalid size of {pkgidx_file}, expected {filesize}, skipped")
-                    pkgidx_file.unlink()
-                    continue
-                if hashlib.sha256(content).hexdigest() != checksum:
-                    logger.error(f"Invalid checksum of {pkgidx_file}, expected {checksum}, skipped")
-                    pkgidx_file.unlink()
-                    continue
-                if pkgidx_content is None and pkgidx_file.stem == "Packages":
-                    logger.info(f"getting packages index content from {pkgidx_file.name}")
-                    suffix = pkgidx_file.suffix
-                    if suffix == ".xz":
-                        pkgidx_content = lzma.decompress(content).decode("utf-8")
-                    elif suffix == ".bz2":
-                        pkgidx_content = bz2.decompress(content).decode("utf-8")
-                    elif suffix == ".gz":
-                        pkgidx_content = gzip.decompress(content).decode("utf-8")
-                    elif suffix == "":
-                        pkgidx_content = content.decode("utf-8")
-                    else:
-                        logger.error("unsupported format")
+    for checksum, filesize, filename in release_entries:
+        fn = Path(filename)
+        if fn.is_absolute() or ".." in fn.parts or not fn.parts:
+            logger.error(f"Unsafe filename in Release: {filename}")
+            return 1
+        pkglist_url = f"{base_url}/dists/{dist}/{filename}"
+        try:
+            rel_to_arch = fn.relative_to(arch_base)
+        except ValueError:
+            rel_to_arch = None
 
-            # Currently only support SHA-256 checksum, because
-            # "Clients may not use the MD5Sum and SHA1 fields for security purposes, and must require a SHA256 or a SHA512 field."
-            # from https://wiki.debian.org/DebianRepository/Format#A.22Release.22_files
-            if line.startswith("SHA256:"):
-                cnt_start = True
-    if not cnt_start:
-        logger.error("Cannot find SHA-256 checksum")
-        return 1
+        if rel_to_arch is not None and rel_to_arch.parts:
+            name = rel_to_arch.name
+            if len(rel_to_arch.parts) == 1 and name.startswith("Packages"):
+                declared_packages_for_arch = True
+            if len(rel_to_arch.parts) == 1 and (
+                name == "Packages"
+                or (
+                    name.startswith("Packages.")
+                    and fn.suffix in SUPPORTED_PACKAGES_SUFFIXES
+                )
+            ):
+                kind = "packages"
+            elif len(rel_to_arch.parts) == 1 and name.startswith("Packages."):
+                logger.info(f"Skipping unselected package index format {filename}")
+                continue
+            else:
+                kind = "index"
+            pkgidx_file = pkgidx_tmp_dir / rel_to_arch
+        else:
+            name = fn.name
+            is_contents = name == f"Contents-{arch}" or name.startswith(
+                f"Contents-{arch}."
+            )
+            if is_contents and fn.parent == Path(repo):
+                kind = "contents"
+                pkgidx_file = comp_tmp_dir / name
+            elif is_contents and fn.parent == Path("."):
+                kind = "contents"
+                pkgidx_file = dist_tmp_dir / name
+            else:
+                logger.warning(f"Ignore the file {filename}")
+                continue
+
+        required = kind in ("packages", "index")
+        pkgidx_file.parent.mkdir(parents=True, exist_ok=True)
+        if check_and_download(pkglist_url, pkgidx_file) != 0:
+            logger.error(f"Failed to download: {pkglist_url}")
+            if required:
+                return 1
+            logger.warning(f"Optional index failed, skipped: {filename}")
+            continue
+
+        try:
+            with pkgidx_file.open("rb") as t:
+                content = t.read()
+        except OSError as e:
+            logger.error(f"Failed to read {pkgidx_file}: {e}")
+            if required:
+                return 1
+            continue
+
+        if len(content) != filesize:
+            logger.error(f"Invalid size of {pkgidx_file}, expected {filesize}, skipped")
+            pkgidx_file.unlink()
+            if required:
+                return 1
+            continue
+        if hashlib.sha256(content).hexdigest() != checksum:
+            logger.error(
+                f"Invalid checksum of {pkgidx_file}, expected {checksum}, skipped"
+            )
+            pkgidx_file.unlink()
+            if required:
+                return 1
+            continue
+        if kind == "packages":
+            expected_pkg_names.add(pkgidx_file.name)
+            packages_to_parse.append((fn.suffix, pkgidx_file))
 
     def collect_tmp_dir():
         try:
             move_files_in(pkgidx_tmp_dir, pkgidx_dir)
             move_files_in(comp_tmp_dir, comp_dir)
+            if arch not in ARCH_NO_PKGIDX:
+                for stale in pkgidx_dir.glob("Packages*"):
+                    if stale.name not in expected_pkg_names and (
+                        stale.is_file() or stale.is_symlink()
+                    ):
+                        logger.info(f"Removing stale package index {stale}")
+                        stale.unlink()
+            for sig_name in ("InRelease", "Release.gpg"):
+                if not (dist_tmp_dir / sig_name).is_file() and (
+                    dist_dir / sig_name
+                ).is_file():
+                    logger.info(f"Removing stale signature {dist_dir / sig_name}")
+                    (dist_dir / sig_name).unlink()
             move_files_in(dist_tmp_dir, dist_dir)
 
-            pkgidx_tmp_dir.rmdir()
-            comp_tmp_dir.rmdir()
-            dist_tmp_dir.rmdir()
+            for tmp_dir in (pkgidx_tmp_dir, comp_tmp_dir, dist_tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             return 0
-        except:
+        except Exception:
             traceback.print_exc()
             return 1
 
@@ -290,13 +477,29 @@ def apt_mirror(
         logger.info(f"Mirroring {base_url} {dist}, {repo}, {arch} done!")
         return 0
 
-    if pkgidx_content is None:
-        logger.error("index is empty, failed")
-        if len(list(pkgidx_dir.glob("Packages*"))) == 0:
-            logger.warning(
-                f"{pkgidx_dir/'Packages'} never existed, upstream may not provide {dist}/{repo}/{arch}, ignore this error"
-            )
-            return 0
+    if not packages_to_parse:
+        if declared_packages_for_arch:
+            logger.error("No supported Packages index format declared for required arch")
+            return 1
+        logger.warning(
+            f"Release does not list Packages for {dist}/{repo}/{arch}, upstream combination may not exist, ignore this error"
+        )
+        return 0
+
+    suffix, selected_pkgidx_file = packages_to_parse[0]
+    logger.info(f"getting packages index content from {selected_pkgidx_file.name}")
+    try:
+        content = selected_pkgidx_file.read_bytes()
+        if suffix == ".xz":
+            pkgidx_content = lzma.decompress(content).decode("utf-8")
+        elif suffix == ".bz2":
+            pkgidx_content = bz2.decompress(content).decode("utf-8")
+        elif suffix == ".gz":
+            pkgidx_content = gzip.decompress(content).decode("utf-8")
+        else:
+            pkgidx_content = content.decode("utf-8")
+    except Exception as e:
+        logger.error(f"Failed to decompress Packages index {selected_pkgidx_file}: {e}")
         return 1
 
     # Download packages
@@ -354,6 +557,9 @@ def apt_mirror(
             logger.error(f"Failed to download {dest_filename}")
             err = 1
 
+    if err != 0:
+        logger.error("Some packages failed to download, keep previous index")
+        return 1
     if collect_tmp_dir() == 1:
         return 1
     logger.info(f"Mirroring {base_url} {dist}, {repo}, {arch} done!")
@@ -428,22 +634,31 @@ def main():
     excluded = []
     deb_set = {}
 
-    for os, arch_list, comp_list in zip(os_list, arch_lists, component_lists):
-        for comp in comp_list:
-            for arch in arch_list:
-                if (
-                    apt_mirror(
-                        args.base_url, os, comp, arch, args.working_dir, deb_set=deb_set,
-                        excluded_packages=excluded,
-                    )
-                    != 0
-                ):
-                    failed.append((os, comp, arch))
-    if excluded:
-        logger.warning(f"Explicitly excluded package entries: {excluded}")
-    if len(failed) > 0:
-        logger.error(f"Failed APT repos of {args.base_url}: {failed}")
-        return 1
+    dists_dir = args.working_dir / "dists"
+    snapshot_dir = snapshot_dist_indexes(dists_dir)
+    try:
+        for os, arch_list, comp_list in zip(os_list, arch_lists, component_lists):
+            for comp in comp_list:
+                for arch in arch_list:
+                    if (
+                        apt_mirror(
+                            args.base_url, os, comp, arch, args.working_dir, deb_set=deb_set,
+                            excluded_packages=excluded,
+                        )
+                        != 0
+                    ):
+                        failed.append((os, comp, arch))
+        if excluded:
+            logger.warning(f"Explicitly excluded package entries: {excluded}")
+        if len(failed) > 0:
+            restore_dist_indexes(snapshot_dir, dists_dir)
+            logger.error(f"Failed APT repos of {args.base_url}: {failed}")
+            return 1
+    except BaseException:
+        restore_dist_indexes(snapshot_dir, dists_dir)
+        raise
+    finally:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
     if args.delete or args.delete_dry_run:
         apt_delete_old_debs(args.working_dir, deb_set, args.delete_dry_run)
 
